@@ -2,6 +2,9 @@
 
 # Next release
 
+- **Online is a Grand Prix:** the host chooses a cup and everyone races its four courses, with points carried from race to race, then the cup's award ceremony plays on every console. After the ceremony the host chooses the next cup. The lobby says which race is next ("Race 2 of 4, Moo Moo Meadows"). Online needs everyone on this version (network protocol 6).
+- **Players' names on the results:** the results board and the award ceremony show each player's license name instead of their character's name (online, every player's; offline, yours).
+- **Start a new license completed:** a new license asks "Unlock everything?". **Yes** unlocks every character, kart, bike, cup, the mixed karts-and-bikes classes and Mirror, so progress isn't lost to a rebuild; **No** starts fresh.
 - **What's new after an update is back:** the first start after an update lists what it adds on the upper screen until A is pressed, as it did up to 0.6.0.
 
 # 0.8.1: online fixes

@@ -1,12 +1,9 @@
-New in 0.8.1:
-Online works on real consoles: joining
-  no longer fails with network port
-  already in use.
-Same Wi-Fi: the race shows up by
-  itself. Press Y to join it.
-Over the internet, most routers now
-  let players in with the host's code.
-Clearer online screens, and a message
-  when the host has gone.
-First start asks before copying the
-  game files to the SD card.
+New in this update:
+Online is a Grand Prix: four races of
+  the host's cup, then the award
+  ceremony on every console.
+Results and the ceremony show players'
+  license names, not characters.
+A new license can start with
+  everything unlocked.
+This screen is back after updates.

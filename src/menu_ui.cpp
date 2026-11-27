@@ -1497,15 +1497,20 @@ static void composeMenuImpl(const MenuState& s,const UiRaceView& race,std::vecto
  case UiPage::EraseLicense:case UiPage::QuitConfirm:{
   const bool quit=s.page==UiPage::QuitConfirm;
   // Over the paused race: the question without the menu banners or Back.
-  if(quit)c.bareTitle("Quit this race?");else c.chrome(s.unlockPrompt?"Unlock everything?":"Erase License?");
+  // A new license's question uses labels the game files already hold (Yes, No,
+  // License Settings) and the runtime font for its words: no rebuild needed.
+  if(quit)c.bareTitle("Quit this race?");else c.chrome(s.unlockPrompt?"License Settings":"Erase License?");
+  if(s.unlockPrompt){
+   c.screenWords("Start this license with everything unlocked?",160,36,13,0xffffffffu,true,300);
+   c.screenWords("Every character, kart, bike, cup and Mirror.",160,52,11,0xc0c0c0ffu,true,300);
+  }
   auto yes=control("YesNoButton","Option0"),no=control("YesNoButton","Option1");
   yes.x=no.x=0;yes.y=50;no.y=-55;
   if(quit)yes.source=no.source="OptionTopButton";
   const char* family=quit?"settings_button":"button";
   const char* panel=quit?"settings_button_free":"button_free";
-  // A new license: Yes unlocks every character, vehicle, cup and Mirror.
-  c.group(UiMenuRole::Choice,0,yes,panel);c.button(family,0,yes,s.unlockPrompt?"Yes, unlock all":"Yes");
-  c.group(UiMenuRole::Choice,1,no,panel);c.button(family,1,no,s.unlockPrompt?"No, start fresh":"No");break;
+  c.group(UiMenuRole::Choice,0,yes,panel);c.button(family,0,yes,"Yes");
+  c.group(UiMenuRole::Choice,1,no,panel);c.button(family,1,no,"No");break;
  }
  case UiPage::Error:{c.chrome("Race unavailable");auto p=control("ConfirmOK","OK");p.x=p.y=0;
   c.group(UiMenuRole::Choice,0,p,"button_free");c.button("button",0,p,"Choose another course");break;}

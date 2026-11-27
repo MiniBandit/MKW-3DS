@@ -2,7 +2,7 @@
 
 Online races are **peer to peer**: the consoles send their karts straight to
 each other. There is no MKW 3DS server, so nothing to pay for or keep running.
-Up to 12 players, VS races on the course the host chooses.
+Up to 12 players race a Grand Prix: the four courses of the cup the host chooses, then the award ceremony.
 
 ## What you need
 
@@ -14,7 +14,7 @@ Up to 12 players, VS races on the course the host chooses.
 ## Race
 
 1. Choose **Online** on the main menu, then **Host a Race** or **Join a Race**.
-2. Choose your driver, vehicle and drift. The host then chooses the course.
+2. Choose your driver, vehicle and drift. The host then chooses the cup.
 3. **Joining on the host's Wi-Fi:** no code. The host's race shows up on the
    number pad in green by itself; press **Y** (or **OK** with nothing typed).
 4. **Joining over the internet:** type the host's 16-digit code on the number
@@ -32,8 +32,11 @@ stuck? Add a Player, type their code." instead, a player who can't get in
 after about ten seconds is told so in their lobby: the host chooses
 **Add a Player** and types **that player's** code (shown in their lobby).
 
-After a race, **Next** takes the host to the course choice and everyone else
-back to the lobby: nobody types a code again. If the host's console goes off
+After a race, **Next** takes everyone back to the lobby, which says which race
+is next ("Race 2 of 4, Moo Moo Meadows"); the host starts it. Points carry over
+from race to race, and after the fourth race every console plays the cup's
+award ceremony with the players' license names. Then the host chooses the next
+cup. Nobody types a code again. If the host's console goes off
 during a race, the others finish it and their lobby says the host has gone.
 
 **B** in the lobby leaves it.
