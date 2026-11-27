@@ -1,3 +1,4 @@
+#include <mkw/racer_names.hpp>
 #include <mkw/award_ui.hpp>
 #include <mkw/award_board_motion.hpp>
 #include <mkw/gp_rank.hpp>
@@ -152,7 +153,7 @@ void AwardUi::draw(Renderer& renderer){
   std::snprintf(rank,sizeof rank,"%u%s",i+1,i==0?"st":i==1?"nd":i==2?"rd":"th");
   const int iconId=characterIcon(player.character);
   const FlowAwardBinding bindings[]={{"position",r.teams?"":rank},{"point",points},{"pts",player.points==1?"pt":"pts"},
-   {"mii_name",player.character<FlowCharacterNames.size()?FlowCharacterNames[player.character]:"Mii"},
+   {"mii_name",racerName(player.racer,player.character)},
    {"chara_icon",nullptr,iconId},{"chara_icon_sha",nullptr,iconId}};
   m.draw(m.rowLayout(),m.boardControl(m.rowControl(i)),
    m.rows[i].data(),m.rows[i].size(),bindings,std::size(bindings));

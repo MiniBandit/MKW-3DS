@@ -91,6 +91,9 @@ public:
  // frame and acts on the requests.
  struct OnlinePlayer {unsigned driver=~0u;std::array<std::uint16_t,10> name{};bool you=false;};
  bool onlineHost=true; // the last choice on the Online page (Host first)
+ // Online races are a Grand Prix of the cup the host chooses: the host's next
+ // race in it (1 to 4).
+ unsigned onlineGpRace=1;
  std::array<OnlinePlayer,12> onlinePlayers{};unsigned onlineCount=0;
  char onlineCode[24]{};    // this console's code, empty until known
  char onlineStatus[96]{};  // what the connection is doing
@@ -112,6 +115,9 @@ public:
  unsigned titleArtwork=0,lastTitleArtwork=~0u;
  std::uint32_t titleRandom=0x731f29a5u;
  std::array<bool,4> licenseOccupied{};std::array<std::array<std::uint32_t,32>,4> licenseCups{};bool saveFailed=false;int eraseLicenseRequest=-1;
+ // A new license: the Yes/No page asks whether it starts with everything
+ // unlocked; Yes sets unlockLicenseRequest to its slot.
+ bool unlockPrompt=false;int unlockLicenseRequest=-1;
  std::array<std::array<std::uint16_t,10>,4> licenseNames{};
  std::array<LicenseUnlockFlags,4> licenseUnlocks{};
  const LicenseUnlockFlags& unlocks()const{return licenseUnlocks[std::min(selection.license,3u)];}

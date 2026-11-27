@@ -1442,7 +1442,10 @@ static void composeMenuImpl(const MenuState& s,const UiRaceView& race,std::vecto
   c.screenWords(s.onlineHost?"Your code, for players on other Wi-Fi":"Your code, if the host asks for it",160,38,14,0xc0c0c0ffu,true,296);
   if(s.onlineCode[0]){char digits[17]{};unsigned n=0;for(const char* ch=s.onlineCode;*ch&&n<16;++ch)if(*ch>='0'&&*ch<='9')digits[n++]=*ch;c.screenCode(digits,160,56,22,true);}
   else c.screenWords("Connecting...",160,58,20,0xffffffffu,true,296);
-  char count[40];std::snprintf(count,sizeof count,"Players: %u of 12",s.onlineCount);
+  // The Grand Prix's next race (a joiner learns it from the host's lobby).
+  char count[48];
+  if(s.onlineGpRace>=1&&s.onlineGpRace<=4)std::snprintf(count,sizeof count,"Race %u of 4, %s. Players: %u",s.onlineGpRace,CourseNames[std::min(s.selection.course,31u)],s.onlineCount);
+  else std::snprintf(count,sizeof count,"Players: %u of 12",s.onlineCount);
   c.screenWords(count,160,84,16,0xffffffffu,true,296);
   if(s.onlineHost){
    const char* variants[]={"ButtonWorld","ButtonRegion"};const char* names[]={"Start Race","Add a Player"};
@@ -1494,14 +1497,15 @@ static void composeMenuImpl(const MenuState& s,const UiRaceView& race,std::vecto
  case UiPage::EraseLicense:case UiPage::QuitConfirm:{
   const bool quit=s.page==UiPage::QuitConfirm;
   // Over the paused race: the question without the menu banners or Back.
-  if(quit)c.bareTitle("Quit this race?");else c.chrome("Erase License?");
+  if(quit)c.bareTitle("Quit this race?");else c.chrome(s.unlockPrompt?"Unlock everything?":"Erase License?");
   auto yes=control("YesNoButton","Option0"),no=control("YesNoButton","Option1");
   yes.x=no.x=0;yes.y=50;no.y=-55;
   if(quit)yes.source=no.source="OptionTopButton";
   const char* family=quit?"settings_button":"button";
   const char* panel=quit?"settings_button_free":"button_free";
-  c.group(UiMenuRole::Choice,0,yes,panel);c.button(family,0,yes,"Yes");
-  c.group(UiMenuRole::Choice,1,no,panel);c.button(family,1,no,"No");break;
+  // A new license: Yes unlocks every character, vehicle, cup and Mirror.
+  c.group(UiMenuRole::Choice,0,yes,panel);c.button(family,0,yes,s.unlockPrompt?"Yes, unlock all":"Yes");
+  c.group(UiMenuRole::Choice,1,no,panel);c.button(family,1,no,s.unlockPrompt?"No, start fresh":"No");break;
  }
  case UiPage::Error:{c.chrome("Race unavailable");auto p=control("ConfirmOK","OK");p.x=p.y=0;
   c.group(UiMenuRole::Choice,0,p,"button_free");c.button("button",0,p,"Choose another course");break;}

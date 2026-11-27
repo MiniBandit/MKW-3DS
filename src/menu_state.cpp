@@ -310,7 +310,9 @@ UiAction MenuState::input(UiInput key){
    if(settingsCustom){enter(UiPage::Settings);uiFocusReset(*this);break;}
    enter(UiPage::License);cursor=auxiliarySlot();uiFocusReset(*this);break;
   case UiPage::RecordsGeneral:case UiPage::RecordsFavorites:case UiPage::RecordsOther:enter(UiPage::LicenseSettings);break;
-  case UiPage::EraseLicense:enter(UiPage::LicenseSettings);cursor=1;uiFocusReset(*this);break;
+  case UiPage::EraseLicense:
+   if(unlockPrompt){unlockPrompt=false;enter(UiPage::MainMenu);break;}
+   enter(UiPage::LicenseSettings);cursor=1;uiFocusReset(*this);break;
   case UiPage::LicenseSettings:enter(UiPage::MainMenu);cursor=7;uiFocusReset(*this);break;
   case UiPage::Mode:enter(UiPage::MainMenu);break;
   case UiPage::EngineClass:case UiPage::VSMode:case UiPage::BattleMode:enter(UiPage::Mode);break;
@@ -454,7 +456,9 @@ UiAction MenuState::input(UiInput key){
   else if(cursor==5)selection.raceTimer=(selection.raceTimer+1)%3;
   else if(cursor==6)selection.mapTurns=!selection.mapTurns;
   break;
- case UiPage::EraseLicense:if(cursor==0){eraseLicenseRequest=int(selection.license);enter(UiPage::License);}else{enter(UiPage::LicenseSettings);cursor=1;uiFocusReset(*this);}break;
+ case UiPage::EraseLicense:
+  if(unlockPrompt){if(cursor==0)unlockLicenseRequest=int(selection.license);unlockPrompt=false;enter(UiPage::MainMenu);break;}
+  if(cursor==0){eraseLicenseRequest=int(selection.license);enter(UiPage::License);}else{enter(UiPage::LicenseSettings);cursor=1;uiFocusReset(*this);}break;
  case UiPage::MainMenu:
   selection.online=cursor==4;
   if(cursor==0)enter(UiPage::Mode);
@@ -498,6 +502,8 @@ UiAction MenuState::input(UiInput key){
   else enter(selection.mode==UiMode::Battle?UiPage::BattleCup:UiPage::Cup);break;
  case UiPage::Cup:
   if(!cupUnlocked(cursor)){unavailable=true;break;}
+  // Online: a Grand Prix of this cup, from its first course.
+  if(selection.online){selection.course=cursor*4;onlineGpRace=1;enter(UiPage::OnlineLobby);break;}
   // A Grand Prix selects the whole cup. VS and Time Trials select a course.
   if(selection.course/4!=cursor||selection.mode==UiMode::GrandPrix)selection.course=cursor*4;
   enter(selection.mode==UiMode::GrandPrix?UiPage::Confirm:UiPage::Course);break;
@@ -553,9 +559,14 @@ UiAction MenuState::input(UiInput key){
   // choice (section 0x4B); Quit (and, without the award scene, the final
   // race's Next) returns to the menus (section 0x41).
   // A Grand Prix goes straight on to the cup's next course.
-  // Online: the host picks the next course and the others wait in the lobby,
-  // also after the last race of a set (the next set starts there).
-  if(cursor==0&&selection.online){enter(onlineHost?UiPage::Cup:UiPage::OnlineLobby);break;}
+  // Online: a Grand Prix. Everyone goes back to the lobby, where the host
+  // starts the cup's next course; after the fourth race (and the award
+  // ceremony) the host chooses the next cup.
+  if(cursor==0&&selection.online){
+   if(onlineHost&&finalRace){enter(UiPage::Cup);break;}
+   if(onlineHost){onlineGpRace=std::min(onlineGpRace+1,4u);selection.course=selection.course/4*4+onlineGpRace-1;}
+   enter(UiPage::OnlineLobby);break;
+  }
   if(cursor==0&&!finalRace&&selection.mode==UiMode::GrandPrix){selection.course=selection.course/4*4+std::min(selection.course%4+1,3u);enter(UiPage::Confirm);return UiAction::StartRace;}
   if(cursor==0&&!finalRace&&selection.mode==UiMode::Battle&&selection.battleCourses){nextBattleStage();enter(UiPage::Confirm);return UiAction::StartRace;}
   if(cursor==0&&!finalRace&&selection.mode==UiMode::VS&&selection.vsCourses){nextVsCourse();enter(UiPage::Confirm);return UiAction::StartRace;}

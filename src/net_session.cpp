@@ -271,16 +271,16 @@ void Session::receiveStun(const uint8_t* data,size_t size){
 
 void Session::sendLobby(){
     Lobby lobby{};lobby.h=header(Type::Lobby);lobby.round=round_;lobby.course=uint8_t(course_);lobby.engineClass=uint8_t(engineClass_);
-    lobby.mirror=mirror_;lobby.count=uint8_t(count_);lobby.started=started_;copyBuild(lobby.build);
+    lobby.mirror=mirror_;lobby.gpRace=uint8_t(gpRace_);lobby.count=uint8_t(count_);lobby.started=started_;copyBuild(lobby.build);
     for(unsigned s=0;s<count_;++s){const auto& p=players_[s];auto& out=lobby.players[s];out={p.id,p.address,p.port,p.garage,uint8_t(p.autoDrift),0,{}};std::memcpy(out.name,p.name,sizeof out.name);}
     sendAll(&lobby,sizeof lobby);
 }
 
-void Session::lobbyStep(unsigned garage,bool autoDrift,unsigned course,unsigned engineClass,bool mirror){
+void Session::lobbyStep(unsigned garage,bool autoDrift,unsigned course,unsigned engineClass,bool mirror,unsigned gpRace){
     poll();stunStep();
     if(mode_==Mode::Host){
         if(!count_){count_=1;slot_=0;}
-        players_[0]={id_,0,0,uint16_t(garage),autoDrift,{}};std::memcpy(players_[0].name,name_,sizeof name_);course_=course;engineClass_=engineClass;mirror_=mirror;
+        players_[0]={id_,0,0,uint16_t(garage),autoDrift,{}};std::memcpy(players_[0].name,name_,sizeof name_);course_=course;engineClass_=engineClass;mirror_=mirror;gpRace_=gpRace;
         // A player who stopped calling has gone back to the menu.
         for(unsigned s=1;s<count_;)if(!started_&&direct_[s]>LobbyTimeout){
             note("> Player %u left the lobby",s+1);
@@ -532,7 +532,7 @@ void Session::receive(const uint8_t* data,size_t size,uint32_t address,uint16_t 
         players_[0].address=hostAddress_;players_[0].port=hostPort_;
         if(mine==255){if(lobby.started&&!announcedWait_){announcedWait_=true;note("> A race started without you. Wait for the next.");}return;}
         const bool first=slot_==255;
-        count_=count;slot_=mine;session_=lobby.h.session;round_=lobby.round;course_=lobby.course;engineClass_=lobby.engineClass;mirror_=lobby.mirror!=0;
+        count_=count;slot_=mine;session_=lobby.h.session;round_=lobby.round;course_=lobby.course;engineClass_=lobby.engineClass;mirror_=lobby.mirror!=0;gpRace_=lobby.gpRace;
         direct_[0]=0;silent_[0]=0;hostGone_=false;
         if(first)note("> In the lobby as player %u",slot_+1);
         if(lobby.started){

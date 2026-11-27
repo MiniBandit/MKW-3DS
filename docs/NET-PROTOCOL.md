@@ -1,4 +1,4 @@
-# MKW 3DS network protocol (version 5)
+# MKW 3DS network protocol (version 6)
 
 How consoles race each other, peer to peer. Any port (3DS, PS Vita) that speaks
 this can join the same races. The source of truth is
@@ -13,7 +13,7 @@ Addresses inside packets are IPv4 in network byte order (as `sin_addr`).
 | Offset | Size | Field | |
 |---|---|---|---|
 | 0 | 4 | magic | `0x314E4B4D` ("MKN1") |
-| 4 | 2 | version | 5 |
+| 4 | 2 | version | 6 |
 | 6 | 1 | type | see below |
 | 7 | 1 | sender | the sender's lobby slot (0 = host), 255 before it has one |
 | 8 | 4 | session | chosen by the host; 0 until known |
@@ -56,7 +56,7 @@ and sends Ping to it every half second, which opens its router.
 | Type | Name | Direction | Body after the header |
 |---|---|---|---|
 | 1 | Hello | joiner → host, every 20 frames while in the lobby | `u32 id, u16 garage, u8 autoDrift, u8 0, u16 reach, u16 lastRound, char version[12], char build[16], u16 name[10]` |
-| 2 | Lobby | host → lobby, every 30 frames | `u16 round, u8 course, u8 engineClass, u8 mirror, u8 count, u8 started, u8 0, char build[16], LobbyPlayer[12]` |
+| 2 | Lobby | host → lobby, every 30 frames | `u16 round, u8 course, u8 engineClass, u8 mirror, u8 count, u8 started, u8 gpRace, char build[16], LobbyPlayer[12]` (gpRace: the race's number in the host's Grand Prix, 1 to 4; 0 for a race on its own) |
 | 3 | Ready | joiner → host, every 6 frames from the end of loading to the end of the countdown | `u16 round, u16 0, u32 time` |
 | 4 | Go | host → a joiner, answering each Ready; host → all, 12 times over the half second before the start | `u16 round, u8 set, u8 0, u32 echo, u32 hostTime, i32 startIn` |
 | 5 | Frame | all → all, each tick (60 a second) | see below |

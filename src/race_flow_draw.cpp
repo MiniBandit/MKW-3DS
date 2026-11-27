@@ -1,3 +1,4 @@
+#include <mkw/racer_names.hpp>
 #include <mkw/flow_text.hpp>
 #include <mkw/race_flow_draw.hpp>
 #include <mkw/race_flow_layout.hpp>
@@ -278,7 +279,7 @@ void FlowDrawer::drawTeamTotals(const RaceResultsFlow& flow,FlowSink sink,void* 
       pictureQuad(batch,pane,state,mat,at,rect);
      }else pictureQuad(batch,pane,state,mat,at);
     }else{
-     const char* text=!std::strcmp(pane.name,"mii_name")?(row.character<24?FlowCharacterNames[row.character]:"Mii"):!std::strcmp(pane.name,"point")?score:!std::strcmp(pane.name,"pts")?FlowPointText[flow.teamRowShown(i)==1?0:1]:nullptr;
+     const char* text=!std::strcmp(pane.name,"mii_name")?racerName(row.racer,row.character):!std::strcmp(pane.name,"point")?score:!std::strcmp(pane.name,"pts")?FlowPointText[flow.teamRowShown(i)==1?0:1]:nullptr;
      textQuads(batch,pane,state,at,text);
     }
     const auto& material=def.materials[pane.material];flush(sink,context,nativeMii?FlowMiiPortraitTexture:pane.kind==2?FlowKanjiFont.texture:material.texture,material.wrapS,material.wrapT,pack(mat.c0),pack(mat.c1));
@@ -349,7 +350,7 @@ void FlowDrawer::draw(const RaceResultsFlow& flow,FlowSink sink,void* context){
      }else{
       const char* text=nullptr;const char* name=pane.name;
       if(!std::strcmp(name,"position"))text=FlowPositionText[std::min(i,11u)];
-      else if(!std::strcmp(name,"player_name"))text=(row.character<24?FlowCharacterNames[row.character]:"Mii");
+      else if(!std::strcmp(name,"player_name"))text=racerName(row.racer,row.character);
       else if(!std::strcmp(name,"get_point"))text=flow.totals()?nullptr:numbers[i][0];
       else if(!std::strcmp(name,"total_score"))text=numbers[i][1];
       else if(!std::strcmp(name,"total_point"))text=FlowPointText[flow.count(i).shown==1?0:1];

@@ -14,7 +14,7 @@ namespace mkw::net {
 // connection code (net_code.hpp); players swap codes to find each other.
 // docs/NET-PROTOCOL.md describes the packets so other ports can join.
 constexpr uint32_t Magic=0x314E4B4D; // "MKN1"
-constexpr uint16_t Version=5;
+constexpr uint16_t Version=6;
 constexpr uint16_t DefaultPort=41750;
 constexpr unsigned MaxPlayers=12;
 // A player's license name: up to 10 UTF-16 characters, 0 after the end.
@@ -32,7 +32,9 @@ struct Hello {Header h;uint32_t id;uint16_t garage;uint8_t autoDrift,reserved;ui
 struct LobbyPlayer {uint32_t id,address;uint16_t port,garage;uint8_t autoDrift,reserved;uint16_t name[NameLength];};
 // Host -> everyone in the lobby, repeated: the next race and who is in it.
 // build: the host's build fingerprint; a joiner only races the same build.
-struct Lobby {Header h;uint16_t round;uint8_t course,engineClass,mirror,count,started,reserved;char build[16];LobbyPlayer players[MaxPlayers];};
+// gpRace: the race's number in the host's Grand Prix (1 to 4), 0 for a race
+// on its own.
+struct Lobby {Header h;uint16_t round;uint8_t course,engineClass,mirror,count,started,gpRace;char build[16];LobbyPlayer players[MaxPlayers];};
 // Either way, in the lobby: punches a route through home routers and shows
 // which consoles can hear each other.
 struct Ping {Header h;uint32_t id;};
@@ -141,7 +143,8 @@ public:
     bool portOpen() const{return portOpen_;}
     // Each frame on the connection screen: the local player's choices
     // (the host's course, class and mirror are the race's).
-    void lobbyStep(unsigned garage,bool autoDrift,unsigned course,unsigned engineClass,bool mirror);
+    // gpRace: the host's Grand Prix race number (1 to 4), 0 for a race on its own.
+    void lobbyStep(unsigned garage,bool autoDrift,unsigned course,unsigned engineClass,bool mirror,unsigned gpRace=0);
     // Host: start the race with the players in the lobby.
     bool canStart() const;
     void start();
@@ -152,12 +155,16 @@ public:
     unsigned course() const{return course_;}
     unsigned engineClass() const{return engineClass_;}
     bool mirror() const{return mirror_;}
+    unsigned gpRace() const{return gpRace_;}
     unsigned count() const{return count_;}
     unsigned slot() const{return slot_;}
     unsigned garage(unsigned slot) const{return players_[slot].garage;}
     bool autoDrift(unsigned slot) const{return players_[slot].autoDrift;}
     // The lobby's player names (this console's own from setName).
     const uint16_t* name(unsigned slot) const{return players_[slot].name;}
+    // The player's console, the same in every race (the lobby's order is not:
+    // it fills up anew before each race).
+    uint32_t playerId(unsigned slot) const{return players_[slot].id;}
     void setName(const uint16_t* name){for(unsigned i=0;i<NameLength;++i)name_[i]=name?name[i]:0;}
     // The host's console can be heard (joiner) / the lobby is open.
     bool inLobby() const{return mode_==Mode::Host?socket_>=0:slot_!=255;}
@@ -240,7 +247,7 @@ private:
     std::array<uint32_t,MaxPlayers> direct_{};   // polls since this slot was heard directly
     std::array<uint16_t,MaxPlayers> reach_{};    // what each slot reports hearing directly
     std::array<bool,MaxPlayers> ready_{},inRound_{};
-    uint16_t round_=0,lastRound_=0;unsigned course_=0,engineClass_=2,goRepeats_=0,readyPolls_=0,syncCalls_=0;bool mirror_=false;
+    uint16_t round_=0,lastRound_=0;unsigned course_=0,engineClass_=2,gpRace_=0,goRepeats_=0,readyPolls_=0,syncCalls_=0;bool mirror_=false;
     // The agreed start: on the host's clock, and how far that clock is ahead of this
     // console's (from the quickest Ready/Go round trip, bestRtt_).
     uint32_t startAt_=0;int32_t clockAhead_=0,bestRtt_=0x7fffffff;

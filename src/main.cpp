@@ -63,6 +63,7 @@
 #include <mkw/blooper_screen_effects.hpp>
 #include <mkw/race_results.hpp>
 #include <mkw/award_results.hpp>
+#include <mkw/racer_names.hpp>
 #include <mkw/award_scene.hpp>
 #include <mkw/staff_scene.hpp>
 #include <mkw/staff_entry.hpp>
@@ -356,7 +357,9 @@ static bool netRace=false,netWaiting=false;static uint32_t netRemoteMask=0,netLo
 // (net_session.hpp FinishKey, 0 none yet); netFirstFinish: the step the first one was known.
 static std::array<uint8_t,12> netLocal{},netItemSeen{};static std::array<uint32_t,12> netFinishKey{};static uint32_t netFirstFinish=0;
 static uint8_t netPlayerOf(unsigned slot){return slot<12?netLocal[slot]:uint8_t(255);}
-static std::array<unsigned,12> netRoster{};static std::array<uint8_t,12> netGlobal{};static std::array<uint32_t,12> netAppliedTick{};
+static std::array<unsigned,12> netRoster{};static std::array<uint8_t,12> netGlobal{};
+// Online Grand Prix: each racer's console (Session::playerId), this race and the last; the host's race number.
+static std::array<uint32_t,12> netIds{},netSetIds{};static unsigned netGpRace=0;static std::array<uint32_t,12> netAppliedTick{};
 // Online: each remote kart's recent path, as its owner sent it (race loop, "Remote karts").
 struct NetKart {
     struct Snap {uint32_t tick=0;K::EGG::Vector3f pos{},ext{},in{};K::EGG::Quatf full{1.f,0.f,0.f,0.f},main{1.f,0.f,0.f,0.f};float speed=0;};
@@ -1545,7 +1548,7 @@ int main() {
         const unsigned driver=menu.selection.driver,vehicle=menu.selection.vehicle;
         const unsigned garage=driver<24?driver*mkw::VehiclesPerDriver+vehicle:unsigned(mkw::GarageChoices.size())+mkw::miiGarageOffset(selectedMiiBody.retailCharacter)+vehicle;
         const unsigned cc=menu.selection.vsClass;
-        net.lobbyStep(garage,menu.selection.automatic,menu.selection.course,std::min(cc,2u),cc==3);
+        net.lobbyStep(garage,menu.selection.automatic,menu.selection.course,std::min(cc,2u),cc==3,menu.onlineHost?menu.onlineGpRace:0);
         {unsigned nearbyCount=0;const uint16_t* nearbyName=nullptr;
          menu.onlineNearby=!menu.onlineHost&&net.nearby(nearbyCount,nearbyName);
          if(menu.onlineNearby){menu.nearbyCount=nearbyCount;std::copy(nearbyName,nearbyName+mkw::net::NameLength,menu.nearbyName.begin());}
@@ -1571,6 +1574,8 @@ int main() {
         }
         std::snprintf(menu.onlineCode,sizeof menu.onlineCode,"%s",net.code());
         menu.onlineFailed=net.failed();menu.onlineCanStart=net.canStart();
+        // A joiner shows the host's Grand Prix race and course.
+        if(!menu.onlineHost){menu.onlineGpRace=net.lobbyCount()?net.gpRace():0;if(menu.onlineGpRace)menu.selection.course=std::min(net.course(),31u);}
         // The host closed its lobby (Bye): nothing more will come from it.
         if(!net.host()&&((net.lobbyCount()&&net.left(0))||net.hostGone())&&!net.started()){menu.onlineFailed=true;std::snprintf(menu.onlineStatus,sizeof menu.onlineStatus,"The host has gone. Press B to go back.");}
         const unsigned count=std::min(net.lobbyCount(),12u);
@@ -1685,7 +1690,10 @@ int main() {
                     fclose(f);
                 }
                 identity.nativeMii[0]=3; // the Mii data version the license screen requires
-                if(!raceMii&&!keepName){identity.name.fill(0);identity.name[0]='Q';identity.name[1]='A';}
+                // qa-name.txt (ASCII) names the license, else "QA".
+                if(!raceMii&&!keepName){identity.name.fill(0);identity.name[0]='Q';identity.name[1]='A';
+                    if(FILE* f=fopen("sdmc:/3ds/mkw-3ds/qa-name.txt","r")){char text[16]{};if(fgets(text,sizeof text,f)){identity.name.fill(0);
+                        for(unsigned i=0;i<identity.name.size()&&text[i]>=' '&&text[i]<0x7f;++i)identity.name[i]=uint16_t(text[i]);}fclose(f);}}
                 return mkw::IdentitySelection::Accepted;
             }
             renderer.waitForGpu();menuAudio.close();
@@ -1800,6 +1808,8 @@ int main() {
                                 created.miiId=mkw::licenseMiiId(identity.nativeMii);
                                 menu.saveFailed=!persistLicense(slot,created);
                                 if(!menu.saveFailed)save=created;
+                                // Ask whether the new license starts with everything unlocked.
+                                if(!menu.saveFailed){menu.unlockPrompt=true;menu.enter(mkw::UiPage::EraseLicense);transition.reset();transition.begin(beforeInput,menu);}
                             }else menu.saveFailed=chosen==mkw::IdentitySelection::Failed;
                             if(!save.occupied){const bool failed=menu.saveFailed;transition.reset();menu=beforeInput;menu.saveFailed=failed;}
 
@@ -1839,6 +1849,19 @@ int main() {
                             menu.saveFailed=!persistLicense(edited,updated);
                             if(!menu.saveFailed){licenseSaves[edited]=updated;menu.licenseNames[edited]=updated.name;}
                         }
+                    }
+                }
+                if(menu.unlockLicenseRequest>=0){
+                    // Yes on a new license's question: every character, vehicle,
+                    // cup, the mixed karts-and-bikes classes and Mirror
+                    // (completion bits 0-52; the staff-roll bits stay clear).
+                    const unsigned target=unsigned(menu.unlockLicenseRequest);menu.unlockLicenseRequest=-1;
+                    if(target<4&&licenseSaves[target].occupied){
+                        auto updated=licenseSaves[target];
+                        for(unsigned bit=0;bit<=52;++bit)updated.unlockFlags[bit/32]|=1u<<(bit%32);
+                        menu.saveFailed=!persistLicense(target,updated);
+                        if(!menu.saveFailed){licenseSaves[target]=updated;menu.licenseUnlocks[target]=updated.unlockFlags;}
+                        report(menu.saveFailed?"license: unlock all failed to save":"license: everything unlocked");
                     }
                 }
                 if(menu.eraseLicenseRequest>=0){
@@ -2327,10 +2350,11 @@ int main() {
             // Local racer 0 is this console; the others follow in lobby order.
             const unsigned me=net.slot();netRemoteMask=0;netRoster=selectedRoster.choices;
             for(unsigned g=0,i=1;g<netCount;++g){
-                const unsigned local=g==me?0:i++;netGlobal[local]=uint8_t(g);netLocal[g]=uint8_t(local);
+                const unsigned local=g==me?0:i++;netGlobal[local]=uint8_t(g);netLocal[g]=uint8_t(local);netIds[local]=net.playerId(g);
                 if(local){netRoster[local]=net.garage(g);netRemoteMask|=1u<<local;}
             }
-            LOGF("online: race course=%u players=%u as player %u",courseChoice,netCount,me+1);
+            netGpRace=net.gpRace();
+            LOGF("online: race course=%u players=%u as player %u, Grand Prix race %u",courseChoice,netCount,me+1,netGpRace);
         }
     };
     // DIAG: the KRKG trace test runs before the menus (no course choice needed).
@@ -2437,10 +2461,21 @@ int main() {
     mkw::GpTelemetry gpTelemetry;
     // Diagnostic overlay: a resumed benchmark's set is the courses left. The saved
     // rule stays 32: licenses only accept the menu's race counts (UiVsRaceCounts).
-    auto raceCount=[&](){return menu.selection.mode==mkw::UiMode::VS?(benchmark?32u-benchmarkStart:menu.selection.vsRaces):4u;};
+    auto raceCount=[&](){return menu.selection.online?4u:menu.selection.mode==mkw::UiMode::VS?(benchmark?32u-benchmarkStart:menu.selection.vsRaces):4u;};
     struct VsSet {unsigned race=0,driver=~0u;std::array<uint8_t,12> finishPositions{};std::array<uint16_t,12> points{},roundStartPoints{};std::array<mkw::GpRacePerformance,4> performance{};std::array<bool,4> performanceCaptured{};std::array<unsigned,4> performanceCourses{};bool next=false;};
     auto vsSetStorage=std::make_unique<VsSet>();auto& vsSet=*vsSetStorage;bool nextRaceQueued=false;
     mkw::BattleSession battleSession;battleSession.reset(menu.selection.battleWins);bool sessionCoin=coinRunnersMode;
+    // Online Grand Prix: the host's race number, and each player's points so far
+    // found by console (the lobby's order changes between races; a player who
+    // joined part-way starts at 0).
+    auto syncNetSet=[&](){
+        if(!netRace||!netGpRace)return; // lan.txt races keep the VS set
+        const unsigned race=std::min(netGpRace,4u);
+        std::array<uint16_t,12> points{};
+        if(race>1)for(unsigned i=0;i<netCount;++i)for(unsigned j=0;j<12;++j)if(netSetIds[j]&&netSetIds[j]==netIds[i]){points[i]=vsSet.points[j];break;}
+        vsSet.race=race;vsSet.points=points;
+        netSetIds={};for(unsigned i=0;i<netCount;++i)netSetIds[i]=netIds[i];
+    };
     auto startVsRace=[&](bool restart){
         if(battleMode){
             if(restart){battleSession.restartRound();vsSet.next=false;nextRaceQueued=false;return;}
@@ -2453,9 +2488,10 @@ int main() {
         else{vsSet=VsSet{};vsSet.race=1;vsSet.driver=driverChoice;selectedStartPositions.fill(0);}
         // Diagnostic overlay: every benchmark race starts on the first-race grid (the player last), as the TPO comparison build does.
         if(benchmark)selectedStartPositions.fill(0);
-        vsSet.next=false;vsSet.roundStartPoints=vsSet.points;
+        vsSet.next=false;syncNetSet();vsSet.roundStartPoints=vsSet.points;
     };
     vsSet.race=1;vsSet.driver=driverChoice; // the first race was chosen above
+    syncNetSet();vsSet.roundStartPoints=vsSet.points;
     struct FlowState {unsigned stage=0;bool preview=false,fall=false,respawn=false,finished=false;} flow;
     auto fillCameraInput=[&](mkw::RaceCameraInput& in){
         auto* kart=K::Kart::KartObjectManager::Instance()->object(0);auto* race=K::System::RaceManager::Instance();
@@ -2531,6 +2567,13 @@ int main() {
             for(unsigned p=0;p<n&&at>0&&size_t(at)<sizeof line;++p)at+=snprintf(line+at,sizeof line-size_t(at)," %u:player %u",p+1,unsigned(netGlobal[order[p]])+1);
             LOGF("%s",line);
         }
+        // Players' license names on the board and the award ceremony.
+        mkw::clearRacerNames();
+        if(netRace)for(unsigned i=0;i<netCount&&i<n;++i)mkw::setRacerName(i,mkw::net::session().name(netGlobal[i]),mkw::net::NameLength);
+        else mkw::setRacerName(0,licenseSaves[activeLicense].name.data(),unsigned(licenseSaves[activeLicense].name.size()));
+        if(kQa){int at=snprintf(line,sizeof line,"results names race %u/%u:",vsSet.race,raceCount());
+            for(unsigned p=0;p<n&&at>0&&size_t(at)<sizeof line;++p)at+=snprintf(line+at,sizeof line-size_t(at)," %u:%s=%u",p+1,mkw::racerName(rows[p].racer,rows[p].character),unsigned(rows[p].previous)+rows[p].gain);
+            report(line);}
         // Time Trials: Next returns to the course choice; no set to finish.
         results.fill(rows.data(),n,battleMode?battleSession.complete():(!timeTrial&&vsSet.race>=raceCount()));
         if(battleMode)results.setBattle(battleSession.wins(mkw::RaceTeam::Red),battleSession.wins(mkw::RaceTeam::Blue),battleSession.target());
@@ -3659,7 +3702,8 @@ int main() {
             auto outcome=mkw::runAwardPodium(renderer,awardResults,report,awardTransitionStart,&scenes);
             const unsigned slot=std::min(menu.selection.license,3u);
             const auto ending=mkw::staffEnding(licenseSaves[slot],awardResults);
-            if(outcome==mkw::AwardSceneResult::Complete&&ending!=mkw::StaffEnding::None){
+            // The staff roll follows offline cups only.
+            if(outcome==mkw::AwardSceneResult::Complete&&ending!=mkw::StaffEnding::None&&!menu.selection.online){
                 outcome=mkw::runStaff(renderer,awardResults,licenseSaves[slot].nativeMii,
                     ending==mkw::StaffEnding::True,mkw::licenseCompleted(licenseSaves[slot].unlockFlags,ending==mkw::StaffEnding::True?56:57),report,scenes);
                 if(outcome==mkw::AwardSceneResult::Complete){
@@ -3673,7 +3717,8 @@ int main() {
             awardResults={};
             if(outcome==mkw::AwardSceneResult::Exit)break;
             menuSound.resetAfterEngineRestart();
-            menu.enter(outcome==mkw::AwardSceneResult::Failed?mkw::UiPage::Error:mkw::UiPage::MainMenu);
+            // Online: back to the lobby (the host chooses the next cup first).
+            menu.enter(outcome==mkw::AwardSceneResult::Failed?mkw::UiPage::Error:menu.selection.online?(menu.onlineHost?mkw::UiPage::Cup:mkw::UiPage::OnlineLobby):mkw::UiPage::MainMenu);
             sectionFadeIn=true;renderer.setDeferred(deferredRace);
             accumulator=0;previous=svcGetSystemTick();lastRefresh=C3D_FrameCounter(0);presentation.reset();
             continue;
@@ -4484,7 +4529,8 @@ int main() {
                                 std::array<uint8_t,12> vehicles{};
                                 const auto& scenario=K::System::RaceConfig::Instance()->raceScenario();
                                 for(unsigned i=0;i<vehicles.size();++i)vehicles[i]=uint8_t(scenario.players[i].vehicle);
-                                awardResults.capture(results,selectedRaceMode,courseChoice/4,selectedEngineClass,selectedMirror,vehicles);
+                                // Online races are a Grand Prix: the cup's ceremony.
+                                awardResults.capture(results,netRace?0u:selectedRaceMode,courseChoice/4,selectedEngineClass,selectedMirror,vehicles);
                                 if(driverChoice>=24)awardResults.raceMii=selectedRaceMii;
                                 awardResults.coinRunners=coinRunnersMode;
                                 awardResults.performance=vsSet.performance;awardResults.performanceCaptured=vsSet.performanceCaptured;
