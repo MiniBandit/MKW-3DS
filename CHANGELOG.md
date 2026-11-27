@@ -1,5 +1,9 @@
 # Changelog
 
+# Next release
+
+- **What's new after an update is back:** the first start after an update lists what it adds on the upper screen until A is pressed, as it did up to 0.6.0.
+
 # 0.8.1: online fixes
 
 A quick update for 0.8.0: scan the QR code on the release page with FBI (this needs the game files that 0.8.0's first start copied to the SD card), or build again with the new builder. Everyone racing together needs 0.8.1.
