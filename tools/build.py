@@ -119,8 +119,8 @@ def main():
         f'#define MKW_VERSION "{(ROOT / "tools/release/VERSION").read_text().strip()}"\n'
     )
 
-    # Shown once on the lower screen after an update (tools/release/WHATS_NEW.txt):
-    # at most 16 lines of 38 characters, the lower screen's 8x8 text grid.
+    # Shown once on the upper screen after an update (tools/release/WHATS_NEW.txt, src/main.cpp showWhatsNew):
+    # at most 16 lines of 38 characters, to fit the screen with its heading.
     news = [
         line.rstrip()
         for line in (ROOT / "tools/release/WHATS_NEW.txt")

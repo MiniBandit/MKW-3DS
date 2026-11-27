@@ -692,6 +692,56 @@ static bool sdContentReady(){
     while(aptMainLoop()){hidScanInput();if(hidKeysDown())break;gfxFlushBuffers();gfxSwapBuffers();gspWaitForVBlank();}
     gfxExit();return false;
 }
+// True only on the first start after an update: the SD card records another
+// version (last-version.txt), or none on a quick update or beside a save
+// (0.7.0 and 0.8.0 wrote no record). A first install only records its
+// version, and later starts match it.
+static bool firstStartAfterUpdate(){
+    char path[64];snprintf(path,sizeof path,"%s/last-version.txt",DATA);
+    char seen[32]={};
+    if(FILE* f=fopen(path,"r")){if(!fgets(seen,sizeof seen,f))seen[0]=0;fclose(f);}
+    seen[strcspn(seen,"\r\n")]=0;
+    if(!strcmp(seen,MKW_VERSION))return false;
+    char save[64];snprintf(save,sizeof save,"%s/rksys.dat",DATA);
+    const bool updated=seen[0]||MKW_QUICK_UPDATE||exists(save);
+    if(FILE* f=fopen(path,"w")){fprintf(f,"%s\n",MKW_VERSION);fclose(f);}
+    return updated;
+}
+// What's new (tools/release/WHATS_NEW.txt) on the upper screen until a
+// button is pressed. False when the console asks the game to close.
+// QA: whats-new-test.txt shows it, saves the screen (whats-new-top.ppm,
+// 400x240) and goes on by itself.
+static bool showWhatsNew(bool qa){
+    consoleInit(GFX_TOP,nullptr);
+    printf("\n  Mario Kart Wii 3DS\n\n  \x1b[33mUpdated to v%s\x1b[0m\n\n",MKW_VERSION);
+    if(MKW_QUICK_UPDATE)printf("  Quick update: your game files stay as\n  they are.\n\n");
+    for(const char* line=MKW_WHATS_NEW;*line;){
+        const char* end=strchr(line,'\n');const int n=end?int(end-line):int(strlen(line));
+        printf("  %.*s\n",n,line);line+=n;if(*line=='\n')++line;
+    }
+    printf("\n  Full list: %s\n\n  \x1b[33mPress A to start.\x1b[0m",ProjectUrl);
+    bool running=true;
+    for(unsigned frame=0;;++frame){
+        if(!aptMainLoop()){running=false;break;}
+        hidScanInput();
+        if(hidKeysDown()&(KEY_A|KEY_B|KEY_START))break;
+        gfxFlushBuffers();gfxSwapBuffers();gspWaitForVBlank();
+        if(qa&&frame==30){
+            u16 w=0,h=0;const auto* fb=reinterpret_cast<const u16*>(gfxGetFramebuffer(GFX_TOP,GFX_LEFT,&w,&h));
+            if(FILE* f=fb?fopen("sdmc:/3ds/mkw-3ds/whats-new-top.ppm","wb"):nullptr){
+                fprintf(f,"P6 %u %u 255\n",unsigned(h),unsigned(w));
+                for(int y=0;y<w;++y)for(int x=0;x<h;++x){const u16 p=fb[size_t(x)*w+(w-1-y)];
+                    const u8 rgb[3]={u8((p>>11)<<3),u8(((p>>5)&63)<<2),u8((p&31)<<3)};fwrite(rgb,1,3,f);}
+                fclose(f);
+            }
+        }
+        if(qa&&frame>60)break;
+    }
+    // consoleInit left the upper screen in RGB565, single-buffered.
+    gfxExit();
+    if(running)gfxInitDefault();
+    return running;
+}
 // Source DrawXlu surfaces do not write depth. Submit them after opaque
 // actors: Koopa Cape's tunnel must cover morays, and Coconut Mall's glass
 // floor must composite over the submerged palm trunks like the scenery.
@@ -783,6 +833,13 @@ int main() {
 #ifndef MKW_EXTERNAL_ASSETS
     if(!embedded&&!sdContentReady())return 1;
 #endif
+    {
+        const bool qaNews=kQa&&exists("sdmc:/3ds/mkw-3ds/whats-new-test.txt");
+        if(qaNews||(!kQa&&firstStartAfterUpdate())){
+            bootStep("what's new");report("what's new shown");
+            if(!showWhatsNew(qaNews))return 0;
+        }
+    }
     bootStep(fromCard?"assets: SD card":"assets: CIA");
     const bool rooted=chdir(assetRoot)==0;
     // From here fopen also finds the files inside the packs (asset_pack.hpp):
