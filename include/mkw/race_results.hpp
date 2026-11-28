@@ -53,6 +53,9 @@ public:
  void reset();
  // RaceHUD::BeforeControlUpdate: the local player has just finished.
  void finish(bool timeTrial=false);
+ // Online: every racer is a player, so a tied total keeps the agreed finishing
+ // order instead of putting this console's own player first (set before fill).
+ void setOnline(bool online){online_=online;}
  // Online: FINISH stays up until every console's result is in.
  void hold(bool wait){hold_=wait;}
  // One 60 Hz tick; returns Event bits. EventFill asks for fill() at once.
@@ -127,7 +130,7 @@ private:
  bool teams_=false;RaceTeam humanTeam_=RaceTeam::None;
  std::array<RaceTeamScore,2> teamScores_{};
  std::array<float,2> teamDisplayed_{};std::array<float,12> teamRowDisplayed_{};
- bool timeTrial_=false,hold_=false;
+ bool timeTrial_=false,hold_=false,online_=false;
  std::array<RaceResultEntry,12> rows_{};
  std::array<RaceResultCount,12> counts_{};
 };

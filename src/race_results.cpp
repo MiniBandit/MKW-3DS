@@ -149,10 +149,12 @@ void RaceResultsFlow::sortTotals(){
  }
  // GPVSLeaderboardTotal::FillRows / ComparePlayers 0x8085A5F4: descending
  // total; on a tie a human ranks first, then this race's points decide.
- std::stable_sort(rows_.begin(),rows_.begin()+count_,[](const RaceResultEntry& a,const RaceResultEntry& b){
+ // Online every console would put its own player first: there a tie goes on
+ // this race's points, then the finishing order every console agrees on.
+ std::stable_sort(rows_.begin(),rows_.begin()+count_,[online=online_](const RaceResultEntry& a,const RaceResultEntry& b){
   const int ta=a.previous+a.gain,tb=b.previous+b.gain;
   if(ta!=tb)return ta>tb;
-  if(a.human!=b.human)return a.human;
+  if(!online&&a.human!=b.human)return a.human;
   return a.gain>b.gain;
  });
  for(unsigned i=0;i<count_;++i){counts_[i].fill(rows_[i].previous+rows_[i].gain,0);teamRowDisplayed_[i]=float(rows_[i].previous);}

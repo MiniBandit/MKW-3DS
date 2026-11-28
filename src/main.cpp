@@ -2575,6 +2575,7 @@ int main() {
             for(unsigned p=0;p<n&&at>0&&size_t(at)<sizeof line;++p)at+=snprintf(line+at,sizeof line-size_t(at)," %u:%s=%u",p+1,mkw::racerName(rows[p].racer,rows[p].character),unsigned(rows[p].previous)+rows[p].gain);
             report(line);}
         // Time Trials: Next returns to the course choice; no set to finish.
+        results.setOnline(netRace);
         results.fill(rows.data(),n,battleMode?battleSession.complete():(!timeTrial&&vsSet.race>=raceCount()));
         if(battleMode)results.setBattle(battleSession.wins(mkw::RaceTeam::Red),battleSession.wins(mkw::RaceTeam::Blue),battleSession.target());
     };
@@ -4531,6 +4532,9 @@ int main() {
                                 for(unsigned i=0;i<vehicles.size();++i)vehicles[i]=uint8_t(scenario.players[i].vehicle);
                                 // Online races are a Grand Prix: the cup's ceremony.
                                 awardResults.capture(results,netRace?0u:selectedRaceMode,courseChoice/4,selectedEngineClass,selectedMirror,vehicles);
+                                if(kQa){int at=snprintf(line,sizeof line,"award order:");
+                                    for(unsigned p=0;p<awardResults.count&&at>0&&size_t(at)<sizeof line;++p)at+=snprintf(line+at,sizeof line-size_t(at)," %u:%s=%u%s",p+1,mkw::racerName(awardResults.players[p].racer,awardResults.players[p].character),awardResults.players[p].points,awardResults.players[p].human?" (you)":"");
+                                    report(line);}
                                 if(driverChoice>=24)awardResults.raceMii=selectedRaceMii;
                                 awardResults.coinRunners=coinRunnersMode;
                                 awardResults.performance=vsSet.performance;awardResults.performanceCaptured=vsSet.performanceCaptured;
