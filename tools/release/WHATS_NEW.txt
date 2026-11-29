@@ -1,4 +1,4 @@
-New in this update:
+New in 0.8.3:
 Online is a Grand Prix: four races of
   the host's cup, then the award
   ceremony on every console.

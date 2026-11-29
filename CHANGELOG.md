@@ -1,6 +1,8 @@
 # Changelog
 
-# Next release
+# 0.8.3: online Grand Prix
+
+A quick update for 0.8.0 and 0.8.1: scan the QR code with FBI (this needs the game files that the first start copied to the SD card), or build again with the new builder. Everyone racing online together needs 0.8.3.
 
 - **Online is a Grand Prix:** the host chooses a cup and everyone races its four courses, with points carried from race to race, then the cup's award ceremony plays on every console. After the ceremony the host chooses the next cup. The lobby says which race is next ("Race 2 of 4, Moo Moo Meadows"). Online needs everyone on this version (network protocol 6).
 - **Players' names on the results:** the results board and the award ceremony show each player's license name instead of their character's name (online, every player's; offline, yours).
