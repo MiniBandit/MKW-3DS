@@ -19,7 +19,8 @@ physics, and rendering, audio and menus are written for the 3DS hardware.
 - **Two-screen menus**, race results and maps, with the Wii's materials, animations, particles and audio restored
 - **Dynamic shadows** and **notification LED** effects, set per license
 - Distance-based opponent detail, for demanding courses
-- **Online VS races** for up to 12 players, console to console with a code, no server ([how to play online](docs/ONLINE-TESTING.md))
+- **Online Grand Prix** for up to 12 players: the host's cup, four races, then the award ceremony with everyone's license names. Console to console, no server; on the same Wi-Fi no code at all ([how to play online](docs/ONLINE-TESTING.md))
+- A new license can **start with everything unlocked**
 
 See [CHANGELOG.md](CHANGELOG.md) for the full list.
 
@@ -127,8 +128,9 @@ Share this builder instead.
 
 ## Quick updates (no rebuilding)
 
-Once you've built this version and copied the SD folder, updates are a small
-**update CIA** (about 3 MB, no game files) installed in one of these ways:
+Once you've built **0.8.0 or newer** and let its first start copy the game
+files to the SD card (choose **A**), updates are a small **update CIA** (about
+3 MB, no game files) installed in one of these ways:
 
 | | |
 |---|---|
@@ -136,9 +138,10 @@ Once you've built this version and copied the SD folder, updates are a small
 | **Universal-Updater**: Settings → Add store → scan this, then install *Mario Kart Wii 3DS (update)* | <img src="docs/universal-updater-qr.png" width="160"> |
 | **Manually**: download `MKW-3DS-Update.cia` from the [latest release](../../releases/latest) and install it with FBI | |
 
-An update is not the game: without a build from your own disc it can't run. If
-an update ever needs newer game files, the game says so on start-up: download
-the latest builder, build again and copy the SD folder again.
+An update is not the game: without a build from your own disc it can't run.
+**A game built with 0.7.0 or older can't use these updates**: build again with
+the latest builder. If an update ever needs newer game files, the game says so
+on start-up: download the latest builder and build again.
 
 ## Controls
 
