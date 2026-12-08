@@ -1,7 +1,7 @@
 # Mario Kart Wii 3DS
 
 A native Nintendo 3DS port of Mario Kart Wii: **dudewhat**'s original port,
-continued by **MiniBandit**, with **Epic**'s Redux merged in as the game.
+continued by **MiniBandit**.
 
 This repository contains **no Nintendo game files**. It builds an installable
 CIA on your own computer from your own Mario Kart Wii disc.
