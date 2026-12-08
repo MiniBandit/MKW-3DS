@@ -240,8 +240,11 @@ def stage_tools():
     dkp=devkitpro_root()
     for need in (dkp/'devkitARM',dkp/'libctru',tool('tex3ds')):
         if not need.exists():raise SystemExit(f'Missing {need}: install devkitPro 3ds-dev (https://devkitpro.org/wiki/Getting_Started)')
-    # The bundled Citro3D needs a current libctru (CTR_ALIGN, #62).
-    if b'CTR_ALIGN' not in (dkp/'libctru/include/3ds/types.h').read_bytes():
+    # The bundled Citro3D needs a current libctru (CTR_ALIGN, #62), and the native
+    # Mii code its Mii types (CFLStoreData, mustache_style; #139).
+    mii=dkp/'libctru/include/3ds/mii.h'
+    mii_types=mii.read_bytes() if mii.exists() else b''
+    if b'CTR_ALIGN' not in (dkp/'libctru/include/3ds/types.h').read_bytes() or b'CFLStoreData' not in mii_types or b'mustache_style' not in mii_types:
         raise SystemExit('devkitPro is out of date. Update it (in the devkitPro MSYS2 window or a terminal: dkp-pacman -Syu), then run the builder again. '
                          'If that is not available, uninstall devkitPro and install the current version: https://devkitpro.org/wiki/Getting_Started')
     # Some of the Windows build tools can't open a path with non-English letters (#89).
