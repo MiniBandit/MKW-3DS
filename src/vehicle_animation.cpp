@@ -238,7 +238,11 @@ void VehicleAnimation::updateAccessories() const{
     auto set=[&](unsigned slot,const C3D_Mtx& m){accessories_[slot]=m;accessorySet_|=uint64_t(1)<<slot;};
     if(bike_&&count_>=2){
         set(0,handle_);
-        set(4,wheelFrames_[0]); // lower fork follows the suspended front axle
+        // The lower fork follows the suspended front axle, at the kart's scale like
+        // the other parts: the wheel frame itself is unscaled, so a shrunk bike's
+        // fork stayed full size (#140, Flame Runner).
+        auto fork=wheelFrames_[0];scale(fork,kartScale_);
+        set(4,fork);
         const Vec3 pivot=displayVec(0x24),delta=wheelLocal_[1]-pivot;
         const float swingAngle=std::atan2(delta.y,-delta.z);
         set(8,multiply(body_,local(pivot,{swingAngle,0,0})));

@@ -2,6 +2,7 @@
 
 # Next release
 
+- Bikes shrink whole when struck by lightning (or grow with a Mega Mushroom): the front fork stayed full size, most visible on the Flame Runner (#140).
 - **R Tricks option** (License Settings): **Off** leaves R to hopping and drifting, as on the Wii; Y and the D-pad still trick (#140).
 - Thanks to **Bowsercaddye** and **CadCaine** (https://github.com/CadCaine) for helping test.
 
