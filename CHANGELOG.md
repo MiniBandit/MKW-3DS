@@ -1,5 +1,9 @@
 # Changelog
 
+# Next release
+
+- Thanks to **Bowsercaddye** and **CadCaine** (https://github.com/CadCaine) for helping test.
+
 # 0.8.3: online Grand Prix
 
 A quick update for 0.8.0 and 0.8.1: scan the QR code with FBI (this needs the game files that the first start copied to the SD card), or build again with the new builder. Everyone racing online together needs 0.8.3.
