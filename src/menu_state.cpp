@@ -102,7 +102,7 @@ unsigned MenuState::count()const{
  case UiPage::License:return 4;
  case UiPage::Drift:case UiPage::VSMode:return 3;
  case UiPage::Settings:return settingsCustom?6:SettingsPresetCount+1;
- case UiPage::LicenseSettings:return 7;
+ case UiPage::LicenseSettings:return 8;
  case UiPage::VSRules:return 7;
  case UiPage::BattleRules:return 6;
  case UiPage::Mode:return 4;
@@ -362,12 +362,13 @@ UiAction MenuState::input(UiInput key){
   focusAge=0;unavailable=false;
   return UiAction::None;
  }
- if(page==UiPage::LicenseSettings&&cursor>=2&&cursor<7&&(key.left||key.right)){
+ if(page==UiPage::LicenseSettings&&cursor>=2&&cursor<8&&(key.left||key.right)){
   if(cursor==2)selection.ledMode=(selection.ledMode+(key.left?3:1))%4;
   else if(cursor==3)selection.ledBrightness=unsigned(std::clamp(int(selection.ledBrightness)+(key.left?-10:10),50,100));
   else if(cursor==4)selection.speedometer=!selection.speedometer;
   else if(cursor==5)selection.raceTimer=(selection.raceTimer+(key.left?2:1))%3;
-  else selection.mapTurns=!selection.mapTurns;
+  else if(cursor==6)selection.mapTurns=!selection.mapTurns;
+  else selection.rTricks=!selection.rTricks;
   focusAge=0;return UiAction::None;
  }
  // Custom's rows are two-way choices: left, right and A switch them. The
@@ -455,6 +456,7 @@ UiAction MenuState::input(UiInput key){
   else if(cursor==4)selection.speedometer=!selection.speedometer;
   else if(cursor==5)selection.raceTimer=(selection.raceTimer+1)%3;
   else if(cursor==6)selection.mapTurns=!selection.mapTurns;
+  else if(cursor==7)selection.rTricks=!selection.rTricks;
   break;
  case UiPage::EraseLicense:
   if(unlockPrompt){if(cursor==0)unlockLicenseRequest=int(selection.license);unlockPrompt=false;enter(UiPage::MainMenu);break;}

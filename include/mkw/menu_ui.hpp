@@ -49,6 +49,9 @@ struct UiSelection {
  unsigned raceTimer=1;
  // Race lower screen: the map turning with the kart (License Settings: Map).
  bool mapTurns=true;
+ // R off a ramp tricks (Mario Kart 7). Off: R only hops and drifts, as on the
+ // Wii; Y and the D-pad still trick (License Settings: R Tricks, #140).
+ bool rTricks=true;
  // Unused since the Settings page (kept so older code compiles): graphics preset.
  unsigned graphics=0;
  bool operator==(const UiSelection&)const=default;

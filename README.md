@@ -150,7 +150,7 @@ on start-up: download the latest builder and build again.
 | Circle Pad | Steer and choose the direction of an item throw |
 | A | Accelerate |
 | B | Brake / reverse |
-| R | Hop and drift; trick off a ramp |
+| R | Hop and drift; trick off a ramp (License Settings > R Tricks: Off leaves R to hopping and drifting) |
 | Y / D-pad Up | Trick / bike wheelie |
 | X / ZL | Look behind |
 | L | Use item |

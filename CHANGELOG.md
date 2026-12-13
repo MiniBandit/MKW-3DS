@@ -2,6 +2,7 @@
 
 # Next release
 
+- **R Tricks option** (License Settings): **Off** leaves R to hopping and drifting, as on the Wii; Y and the D-pad still trick (#140).
 - Thanks to **Bowsercaddye** and **CadCaine** (https://github.com/CadCaine) for helping test.
 
 # 0.8.3: online Grand Prix

@@ -3926,7 +3926,8 @@ int main() {
             // Y tricks/wheelies anywhere; hold X or ZL for rear view. ZR equals D-pad Up. QA owns X/Y.
             static unsigned rampTrickFrames=0;
             if(down&KEY_R)rampTrickFrames=8;else if(rampTrickFrames)--rampTrickFrames;
-            const bool rampTrick=fullRace&&rampTrickFrames&&(held&KEY_R)&&[]{
+            // License Settings > R Tricks: Off keeps R to hopping and drifting.
+            const bool rampTrick=fullRace&&menu.selection.rTricks&&rampTrickFrames&&(held&KEY_R)&&[]{
                 auto* kart=K::Kart::KartObjectManager::Instance()->object(0);
                 return kart->status().onBit(K::Kart::eStatus::Trickable,K::Kart::eStatus::HalfPipeRamp,K::Kart::eStatus::OverZipper)||
                     kart->state()->boostRampType()>=0;
