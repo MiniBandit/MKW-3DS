@@ -89,3 +89,7 @@ build-cia-log.txt
 
 mkw-rom/*
 !mkw-rom/.gitkeep
+
+# Players' Riivolution mods (docs/MODS.md); only the instructions are tracked.
+mods/*
+!mods/README.txt

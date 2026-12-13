@@ -2,6 +2,7 @@
 
 # Next release
 
+- **Riivolution mods** (experimental): put a Wii mod in the builder's `mods` folder and build. Mods that replace files work: custom tracks in existing slots, textures, music, character and kart models. Patches to the Wii's code can't apply and are listed as skipped. Choices go in `mods/choices.txt`; a modded game races online only with the same mods (docs/MODS.md, #140).
 - Bikes shrink whole when struck by lightning (or grow with a Mega Mushroom): the front fork stayed full size, most visible on the Flame Runner (#140).
 - **R Tricks option** (License Settings): **Off** leaves R to hopping and drifting, as on the Wii; Y and the D-pad still trick (#140).
 - Thanks to **Bowsercaddye** and **CadCaine** (https://github.com/CadCaine) for helping test.

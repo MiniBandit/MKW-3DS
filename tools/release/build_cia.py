@@ -469,9 +469,41 @@ def step_jobs(name,jobs):
     if fit<jobs:log(f'{name}: {fit} at a time ({free/2**30:.1f} GiB free memory)')
     return min(jobs,fit)
 
-def stage_cook(disc,jobs,force,check=False):
+MODS=ROOT/'mods'
+def mod_applier():
+    from riivolution import Applier
+    return Applier(ROOT/'data/extracted',ROOT/'data/mods')
+
+def stage_mods():
+    """Riivolution file mods in mods/ (tools/riivolution.py, docs/MODS.md).
+    Returns the files to swap in, and whether everything must convert again
+    (the mods or their choices changed since the last build)."""
+    from riivolution import plan,fingerprint
+    applier=mod_applier()
+    files,warnings,summary=plan(MODS) if MODS.is_dir() else ({},[],[])
+    if files and shared_checkout():raise SystemExit('Mods need a builder folder of its own (this one links to a shared checkout).')
+    for line in summary:log('mods: on:',line)
+    for w in warnings:log('mods:',w)
+    # cooked.txt: the mods the converted files were last finished with. Written only
+    # after every step succeeds, so a build stopped half way converts again.
+    fp=fingerprint(files);old=applier.record()['fingerprint']
+    cooked_note=ROOT/'data/mods/cooked.txt'
+    cooked=cooked_note.read_text().strip() if cooked_note.is_file() else ''
+    if fp==old==cooked:return files,summary,fp,False
+    if old and old!=fp:log('mods: the mods changed since the last build: putting the disc\'s own files back');applier.restore()
+    if fp:log(f'mods: building with {len(files)} files from mods/ (choices in mods/choices.txt): every game file is converted again')
+    else:log('mods: none now: every game file is converted again from the disc\'s own files')
+    return files,summary,fp,True
+
+def stage_cook(disc,jobs,force,check=False,mods=None):
     shared=shared_checkout();stamps=ROOT/'build/release/cook';stamps.mkdir(parents=True,exist_ok=True)
     rerun=force
+    files,summary,fp=mods or ({},[],'')
+    applier=mod_applier()
+    # Swap the mods' files in now, and again after any step that extracts more of
+    # the disc (it writes the disc's own files over them).
+    def apply_mods():return applier.apply(files,summary,fp) if files else []
+    apply_mods()
     for name,cmd,outputs in COOK_STEPS:
         stamp=stamps/(name.replace(' ','-')+'.done');fingerprint=step_fingerprint(cmd)
         missing=missing_outputs(ROOT,outputs)
@@ -496,10 +528,15 @@ def stage_cook(disc,jobs,force,check=False):
         log(f'step {[n for n,*_ in COOK_STEPS].index(name)+1}/{len(COOK_STEPS)}: {name}')
         for c in commands:
             scrub_appledouble();add_case_aliases();run([str(a).replace('{py}',sys.executable).replace('{disc}',str(disc)).replace('{jobs}',str(step_jobs(name,jobs))) for a in c])
+            if any('extract_disc.py' in str(a) for a in c):apply_mods()
         missing=missing_outputs(ROOT,outputs)
         if missing:raise SystemExit(f"Cook step '{name}' did not produce valid outputs: {', '.join(missing)}")
         stamp.write_text(f'fingerprint {fingerprint}\n{time.monotonic()-start:.0f} s\n')
         for path in PRUNE_AFTER.get(name,()):shutil.rmtree(ROOT/path,ignore_errors=True)
+    for disc_path in apply_mods():log(f'mods: {disc_path} is not a file on the disc: skipped')
+    if not check:
+        note=ROOT/'data/mods/cooked.txt'
+        if fp or note.is_file():note.parent.mkdir(parents=True,exist_ok=True);note.write_text(fp+'\n')
 
 def stage_compile(jobs):
     run([sys.executable,'tools/build.py','--jobs',str(jobs),'--release'])
@@ -512,6 +549,11 @@ def stage_package(version,cci,keep_stage,embed_assets=False):
     # Without it the receipt says so, and packaging leaves the resource out.
     run([sys.executable,'tools/stage_native_mii_resource.py',*(['CFL_Res.dat'] if (ROOT/'CFL_Res.dat').is_file() else ['--none'])])
     run([sys.executable,'tools/package_sd.py','--no-zip'])
+    # A game built with mods says so (src/main.cpp reads it): it races online
+    # only with games built with the same mods.
+    mods_note=ROOT/'build/playable/3ds/mkw-3ds/mods.txt';fp=mod_applier().record()['fingerprint']
+    if fp:mods_note.write_text(fp+'\n'+'\n'.join(mod_applier().record()['summary'])+'\n',encoding='utf-8')
+    else:mods_note.unlink(missing_ok=True)
     import package_cia
     # The CIA reads the game files from the SD card unless asked to carry them
     # (a cartridge image for emulators always does).
@@ -545,7 +587,10 @@ def main():
     p.add_argument('--check',action='store_true',help='verify tools, disc and cooked assets, then stop')
     p.add_argument('--cook-only',action='store_true',help='stop after cooking')
     a=p.parse_args()
-    keep_console_running();stage_tools();stage_sources();stage_disc(a.disc);check_game_code(a.disc);stage_cook(a.disc,a.jobs,a.force_cook,a.check)
+    keep_console_running();stage_tools();stage_sources();stage_disc(a.disc);check_game_code(a.disc)
+    *mods,mods_changed=stage_mods()
+    if mods_changed and a.check:raise SystemExit('The mods changed: run the builder (without --check) to convert the game files again')
+    stage_cook(a.disc,a.jobs,a.force_cook or mods_changed,a.check,mods)
     if a.check:log('check passed: ready to compile and package');return
     if a.cook_only:log('cook complete');return
     if not a.skip_compile:stage_compile(a.jobs)

@@ -849,6 +849,10 @@ int main() {
     // the package keeps only the program and its stamp loose.
     if(rooted)mkw::pack::open();
     bootStep("packs open");
+    // Game files built with mods (the builder's mods folder) carry mods.txt:
+    // its first line is the mods' fingerprint, for the online identity.
+    if(FILE* f=fopen("mods.txt","r")){char fingerprint[80]{};if(fgets(fingerprint,sizeof fingerprint,f)){fingerprint[strcspn(fingerprint,"\r\n")]=0;
+        mkw::net::setMods(fingerprint);char text[120];snprintf(text,sizeof text,"mods: %s",fingerprint);report(text);bootStep("mods");}fclose(f);}
     if(!rooted||!exists("Race/Common.szs")){
         report("FAIL asset directory or Race/Common.szs");
         return startupFailure("Game resources could not be found.");

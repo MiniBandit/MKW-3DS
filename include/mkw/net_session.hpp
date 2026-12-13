@@ -8,6 +8,10 @@
 #include <mkw/net_upnp.hpp>
 
 namespace mkw::net {
+// A game built with mods (sd:/3ds/mkw-3ds/mods.txt, tools/riivolution.py):
+// its online identity mixes in the mods' fingerprint and its version reads
+// "<version>+mods", so it races only games with the same mods. Call once at start-up.
+void setMods(const char* fingerprint);
 // Online and LAN racing, peer to peer: every console sends its kart straight
 // to every other console (UDP). No server of ours is involved: each console
 // learns its internet address from a public STUN server and shows it as a

@@ -44,11 +44,12 @@ uint32_t resolve(const char* name){
     if(hostent* h=gethostbyname(name);h&&h->h_addrtype==AF_INET&&h->h_addr_list[0]){uint32_t v;std::memcpy(&v,h->h_addr_list[0],4);return v;}
     return 0;
 }
-bool sameBuild(const char build[16]){
-    char mine[16]{};std::memcpy(mine,MKW_BUILD_ID,std::min(sizeof mine,std::strlen(MKW_BUILD_ID)));
-    return !std::memcmp(mine,build,sizeof mine);
-}
-void copyBuild(char build[16]){std::memset(build,0,16);std::memcpy(build,MKW_BUILD_ID,std::min<size_t>(16,std::strlen(MKW_BUILD_ID)));}
+// This game's online identity: the build fingerprint, mixed with the mods'
+// fingerprint when the game files were built with mods (setMods), so a modded
+// game races only games with the same code and the same mods.
+char buildIdentity[17]=MKW_BUILD_ID,versionText[12]=MKW_VERSION;
+bool sameBuild(const char build[16]){return !std::memcmp(buildIdentity,build,16);}
+void copyBuild(char build[16]){std::memcpy(build,buildIdentity,16);}
 #ifndef MKW_RELEASE
 // Test builds: qa-net-lag.txt "latency jitter burst loss" (milliseconds,
 // milliseconds, milliseconds, percent) holds received packets back like a
@@ -302,7 +303,7 @@ void Session::lobbyStep(unsigned garage,bool autoDrift,unsigned course,unsigned 
     if(slot_==255||!started_){
         if(polls_%HelloEvery==0){
             Hello hello{};hello.h=header(Type::Hello);hello.id=id_;hello.garage=uint16_t(garage);hello.autoDrift=autoDrift;
-            hello.reach=reachMask();hello.lastRound=lastRound_;std::snprintf(hello.version,sizeof hello.version,"%s",MKW_VERSION);copyBuild(hello.build);
+            hello.reach=reachMask();hello.lastRound=lastRound_;std::snprintf(hello.version,sizeof hello.version,"%s",versionText);copyBuild(hello.build);
             std::memcpy(hello.name,name_,sizeof hello.name);
             sendTo(hostAddress_,hostPort_,&hello,sizeof hello);
         }
@@ -337,7 +338,7 @@ void Session::portStep(){
 void Session::beaconTo(uint32_t address,uint16_t port){
     if(!count_){count_=1;slot_=0;}
     Beacon beacon{};beacon.h=header(Type::Beacon);beacon.count=uint8_t(count_);beacon.started=started_;copyBuild(beacon.build);
-    std::memcpy(beacon.name,name_,sizeof beacon.name);std::snprintf(beacon.version,sizeof beacon.version,"%s",MKW_VERSION);
+    std::memcpy(beacon.name,name_,sizeof beacon.name);std::snprintf(beacon.version,sizeof beacon.version,"%s",versionText);
     unsigned n=0;for(const char* c=code_;*c&&n<sizeof beacon.code;++c)if(*c>='0'&&*c<='9')beacon.code[n++]=*c;
     sendTo(address,port,&beacon,sizeof beacon);
 }
@@ -674,5 +675,17 @@ void Session::newRound(){
         if(count_>1)count_=1;
         if(!round_)round_=1;
     }else{started_=false;slot_=255;count_=0;}
+}
+}
+
+namespace mkw::net {
+void setMods(const char* fingerprint){
+    if(!fingerprint||!*fingerprint)return;
+    // FNV-1a over the build fingerprint and the mods' (16 hex digits).
+    uint64_t h=1469598103934665603ull;
+    auto mix=[&](const char* s){for(;*s;++s){h^=uint8_t(*s);h*=1099511628211ull;}};
+    mix(MKW_BUILD_ID);mix("/");mix(fingerprint);
+    std::snprintf(buildIdentity,sizeof buildIdentity,"%016llx",(unsigned long long)h);
+    std::snprintf(versionText,sizeof versionText,"%s+mods",MKW_VERSION);
 }
 }
