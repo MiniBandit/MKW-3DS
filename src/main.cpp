@@ -386,7 +386,10 @@ static void configure(K::System::RaceConfig* config,void* context) {
     s.teams=selectedTeams;s.humanTeam=uint8_t(selectedHumanTeam);s.battleType=coinRunnersMode?1:0;
     if(fullRace){static_cast<mkw::RaceGrid*>(context)->configure(*config,selectedGarageIndex(),netRace?netCount:timeTrial?(staffGhost&&!watchReplay?2:1):12,netRace?&netRoster:selectedRoster.ready?&selectedRoster.choices:nullptr);for(unsigned i=0;i<s.playerCount;++i)s.players[i].startPosition=selectedStartPositions[i];s.players[0].driftIsAuto=automaticDrift;
         // RaceConfig::initControllers takes the ghost's racer and inputs from its file.
-        if(staffGhost){config->setGhost(staffGhostFile.data());s.players[watchReplay?0:1].type=K::System::RaceConfig::Player::Type::Ghost;}
+        // The ghost's file goes in its own racer's slot (RaceConfig::initGhost reads
+            // m_ghosts[racer]): a raced ghost is racer 1, a watched replay racer 0. Slot 0
+            // alone left a raced ghost empty: no driver or kart, "Load Failed" (#121).
+            if(staffGhost){const unsigned racer=watchReplay?0:1;config->setGhost(staffGhostFile.data(),racer);s.players[racer].type=K::System::RaceConfig::Player::Type::Ghost;}
         // Online: every console builds the same grid in lobby order, host first.
         if(netRace)for(unsigned i=0;i<netCount;++i){s.players[i].startPosition=uint8_t(netGlobal[i]+1);if(i)s.players[i].driftIsAuto=mkw::net::session().autoDrift(netGlobal[i]);}
         if(netRace)s.players[0].driftIsAuto=automaticDrift;

@@ -2,6 +2,7 @@
 
 # Next release
 
+- **Racing a staff ghost** in Time Trials works again: it stopped with "Load Failed: Opponent Graphics" because the ghost's file went to the wrong racer (#121). Watching a replay was not affected.
 - Builder: no longer downloads cfl-tool, whose GitHub repository is gone: builds asked for a GitHub username and password and then failed (#141). Downloads never ask for a login now; a missing repository stops with a message.
 - Builder: a folder reused from an older builder moves its noclip copy to the right revision instead of stopping with "unexpected revision" (#144).
 - **HOME Menu icon:** the Wii save file's icon (Mario in his kart), made from your disc (#72).
