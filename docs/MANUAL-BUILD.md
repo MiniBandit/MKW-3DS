@@ -12,7 +12,7 @@ any converters you need. Install makerom/bannertool separately for CIA work.
 The reference identities in dependencies.json, vendor/sources.lock.json and
 tools/release/toolchain.lock.json are data only. They perform no downloads.
 Patched Kinoko/Citro3D/CFL sources are bundled; preserve those patches.
-Acquire noclip, gclib and cfl-tool manually at the listed revisions, and apply
+Acquire noclip and gclib manually at the listed revisions, and apply
 the relevant patch files yourself. Then install the packages listed in
 package.json and requirements.txt using npm/pip yourself.
 
@@ -70,7 +70,8 @@ resource families. The old all-game entrypoint is gone. In particular:
   default portrait metadata to their required input paths manually.
 - After prepare_award_assets, separately run export_award_scene, then
   cook_award_cameras, then cook_gp_rank.cook for the rank table.
-- generate_native_icon.py requires an already acquired pinned cfl-tool checkout.
+- generate_native_icon.py keeps the committed include/mkw/native_mii_icon_body.hpp
+  (cfl-tool's repository is gone); with a pinned cfl-tool checkout it converts it again.
 - Castle checkpoint boundaries and the approved triangle-mask table are
   already bundled in include/mkw/castle_regions.hpp. Reuse them; normal
   builds need no browser or visibility rebake. The existing runtime geometry

@@ -2,6 +2,8 @@
 
 # Next release
 
+- Builder: no longer downloads cfl-tool, whose GitHub repository is gone: builds asked for a GitHub username and password and then failed (#141). Downloads never ask for a login now; a missing repository stops with a message.
+- Builder: a folder reused from an older builder moves its noclip copy to the right revision instead of stopping with "unexpected revision" (#144).
 - **HOME Menu icon:** the Wii save file's icon (Mario in his kart), made from your disc (#72).
 - **Riivolution mods** (experimental): put a Wii mod in the builder's `mods` folder and build. Mods that replace files work: custom tracks in existing slots, textures, music, character and kart models. Patches to the Wii's code can't apply and are listed as skipped. Choices go in `mods/choices.txt`; a modded game races online only with the same mods (docs/MODS.md, #140).
 - Bikes shrink whole when struck by lightning (or grow with a Mega Mushroom): the front fork stayed full size, most visible on the Flame Runner (#140).

@@ -6,7 +6,12 @@ from course_catalog import ROOT
 PIN='be72a29be54b04201372516aa64bab129e3ead7a'
 def main():
  repo=ROOT/'vendor/cfl-tool'
- if not repo.exists():raise FileNotFoundError('Acquire the pinned cfl-tool checkout manually; see dependencies.json and docs/MANUAL-BUILD.md')
+ header=ROOT/'include/mkw/native_mii_icon_body.hpp'
+ # cfl-tool's repository is gone (#141): the header converted from it is
+ # committed, and is used as it is when there is no checkout.
+ if not repo.exists():
+  if header.is_file():print('native Mii icon body: using the committed include/mkw/native_mii_icon_body.hpp');return
+  raise FileNotFoundError('include/mkw/native_mii_icon_body.hpp is missing: download the builder again')
  actual=subprocess.check_output(['git','-C',str(repo),'rev-parse','HEAD'],text=True).strip()
  if actual!=PIN:raise ValueError('cfl-tool revision mismatch')
  b=(repo/'data/IconBody.iqm').read_bytes()
