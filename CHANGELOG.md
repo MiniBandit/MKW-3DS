@@ -4,6 +4,7 @@
 
 A quick update for 0.8.0 and 0.8.1: scan the QR code with FBI (this needs the game files that the first start copied to the SD card), or build again with the new builder. Everyone racing online together needs 0.8.3.
 
+- Builder update (14 December, same game): no longer downloads cfl-tool, whose GitHub repository is gone, so builds stopped asking for a GitHub username and password and failing (#141); downloads never ask for a login now. A folder reused from an older builder moves its noclip copy to the right revision instead of stopping with "unexpected revision" (#144).
 - **Online is a Grand Prix:** the host chooses a cup and everyone races its four courses, with points carried from race to race, then the cup's award ceremony plays on every console. After the ceremony the host chooses the next cup. The lobby says which race is next ("Race 2 of 4, Moo Moo Meadows"). Online needs everyone on this version (network protocol 6).
 - **Players' names on the results:** the results board and the award ceremony show each player's license name instead of their character's name (online, every player's; offline, yours).
 - **Start a new license completed:** a new license asks "Unlock everything?". **Yes** unlocks every character, kart, bike, cup, the mixed karts-and-bikes classes and Mirror, so progress isn't lost to a rebuild; **No** starts fresh.
