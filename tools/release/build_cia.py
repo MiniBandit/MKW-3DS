@@ -484,13 +484,11 @@ def stage_mods():
     if files and shared_checkout():raise SystemExit('Mods need a builder folder of its own (this one links to a shared checkout).')
     for line in summary:log('mods: on:',line)
     for w in warnings:log('mods:',w)
-    # cooked.txt: the mods the converted files were last finished with. Written only
-    # after every step succeeds, so a build stopped half way converts again.
+    # Each step's done-stamp carries the mods' fingerprint (stage_cook), so changed
+    # mods convert everything again and a build stopped half way resumes.
     fp=fingerprint(files);old=applier.record()['fingerprint']
-    cooked_note=ROOT/'data/mods/cooked.txt'
-    cooked=cooked_note.read_text().strip() if cooked_note.is_file() else ''
-    if fp==old==cooked:return files,summary,fp,False
-    if old and old!=fp:log('mods: the mods changed since the last build: putting the disc\'s own files back');applier.restore()
+    if fp==old:return files,summary,fp,False
+    if old:log('mods: the mods changed since the last build: putting the disc\'s own files back');applier.restore()
     if fp:log(f'mods: building with {len(files)} files from mods/ (choices in mods/choices.txt): every game file is converted again')
     else:log('mods: none now: every game file is converted again from the disc\'s own files')
     return files,summary,fp,True
@@ -506,6 +504,8 @@ def stage_cook(disc,jobs,force,check=False,mods=None):
     apply_mods()
     for name,cmd,outputs in COOK_STEPS:
         stamp=stamps/(name.replace(' ','-')+'.done');fingerprint=step_fingerprint(cmd)
+        # Built with mods: the step's output depends on them too.
+        if fp:fingerprint=hashlib.sha256(f'{fingerprint}/mods/{fp}'.encode()).hexdigest()[:16]
         missing=missing_outputs(ROOT,outputs)
         present=bool(outputs) and not missing
         # A fresh tree trusts only success stamps (a failed step can leave its
@@ -534,9 +534,6 @@ def stage_cook(disc,jobs,force,check=False,mods=None):
         stamp.write_text(f'fingerprint {fingerprint}\n{time.monotonic()-start:.0f} s\n')
         for path in PRUNE_AFTER.get(name,()):shutil.rmtree(ROOT/path,ignore_errors=True)
     for disc_path in apply_mods():log(f'mods: {disc_path} is not a file on the disc: skipped')
-    if not check:
-        note=ROOT/'data/mods/cooked.txt'
-        if fp or note.is_file():note.parent.mkdir(parents=True,exist_ok=True);note.write_text(fp+'\n')
 
 def stage_compile(jobs):
     run([sys.executable,'tools/build.py','--jobs',str(jobs),'--release'])
@@ -590,7 +587,7 @@ def main():
     keep_console_running();stage_tools();stage_sources();stage_disc(a.disc);check_game_code(a.disc)
     *mods,mods_changed=stage_mods()
     if mods_changed and a.check:raise SystemExit('The mods changed: run the builder (without --check) to convert the game files again')
-    stage_cook(a.disc,a.jobs,a.force_cook or mods_changed,a.check,mods)
+    stage_cook(a.disc,a.jobs,a.force_cook,a.check,mods)
     if a.check:log('check passed: ready to compile and package');return
     if a.cook_only:log('cook complete');return
     if not a.skip_compile:stage_compile(a.jobs)

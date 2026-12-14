@@ -6,6 +6,13 @@ from course_catalog import ROOT,courses
 from import_courses import kmp_database
 from unpack_szs import unpack
 MATERIALS=json.loads((ROOT/'config/startline-materials.json').read_text())
+# Course archives a Riivolution mod replaced (tools/riivolution.py): their models
+# have their own material names, so the slot's finish-line materials may not exist.
+def modded():
+ record=ROOT/'data/mods/record.json'
+ if not record.is_file():return set()
+ r=json.loads(record.read_text());return {p.lower() for p in r.get('replaced',[])+r.get('created',[])}
+MODDED=modded()
 def one(c):
  folder=ROOT/'assets/courses'/c['key'];unpack(ROOT/'data/extracted'/c['archive'],folder)
  out=ROOT/'build/startline-source'/c['key'];out.mkdir(parents=True,exist_ok=True)
@@ -24,7 +31,13 @@ def one(c):
     if max(cross)-min(cross)>1600 or abs(sum(cross)/3)>1300 or max(along)<-length*.6 or min(along)>length*.6:continue
     if abs(sum(v[1] for v in t)/3-kt[1])>120:continue
     faces.add(','.join(str(round(x*16)) for p in sorted(tuple(v[:3]) for v in t) for x in p))
- if not faces:raise ValueError('No finish-line faces: '+c['key'])
+ if not faces:
+  # A modded course keeps its finish line on the course's own sampler: these faces
+  # only give the line's triangles their own texture filtering.
+  if c['archive'].lower() in MODDED:
+   print(f"{c['id']} {c['key']}: modded course, no finish-line faces found: its line keeps the course's texture filtering",flush=True)
+   return c['prefix'],{'materials':names,'faces':[]}
+  raise ValueError('No finish-line faces: '+c['key'])
  print(c['id'],len(faces),flush=True)
  return c['prefix'],{'materials':names,'faces':sorted(faces)}
 if __name__=='__main__':
