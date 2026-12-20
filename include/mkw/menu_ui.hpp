@@ -121,6 +121,9 @@ public:
  // A new license: the Yes/No page asks whether it starts with everything
  // unlocked; Yes sets unlockLicenseRequest to its slot.
  bool unlockPrompt=false;int unlockLicenseRequest=-1;
+ // The same question for a license already in use (License Settings: Unlock
+ // Everything): its answer goes back there.
+ bool unlockExisting=false;void leaveUnlockPrompt();
  std::array<std::array<std::uint16_t,10>,4> licenseNames{};
  std::array<LicenseUnlockFlags,4> licenseUnlocks{};
  const LicenseUnlockFlags& unlocks()const{return licenseUnlocks[std::min(selection.license,3u)];}

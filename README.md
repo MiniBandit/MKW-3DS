@@ -21,7 +21,7 @@ physics, and rendering, audio and menus are written for the 3DS hardware.
 - **Dynamic shadows** and **notification LED** effects, set per license
 - Distance-based opponent detail, for demanding courses
 - **Online Grand Prix** for up to 12 players: the host's cup, four races, then the award ceremony with everyone's license names. Console to console, no server; on the same Wi-Fi no code at all ([how to play online](docs/ONLINE-TESTING.md))
-- A new license can **start with everything unlocked**
+- Any license can have **everything unlocked**: when you make it, or later in License Settings
 
 - **Riivolution mods** that replace files (custom tracks, textures, music, models), built in from the `mods` folder ([how](docs/MODS.md))
 

@@ -1410,11 +1410,12 @@ int main() {
         unsigned unlockCondition=~0u,unlockBit=~0u,titleArtwork=0;
         bool modal=false;mkw::UiPage underlayPage=mkw::UiPage::Strap;unsigned underlayCursor=0;
         unsigned onlinePlayers=0; // the lobby's cards: count, drivers and names
+        bool unlockPrompt=false;  // Erase License and the unlock question share a page
         bool operator==(const ResidencyKey&)const=default;
     };
     auto residencyKey=[](const mkw::MenuState& state,const mkw::MenuState* underlay){
         ResidencyKey key;key.page=state.page;key.cursor=state.cursor;key.selection=state.selection;key.unavailable=state.unavailable;key.titleArtwork=state.titleArtwork;
-        key.unlockCondition=state.unlockCondition;key.unlockBit=state.unlockBit;
+        key.unlockCondition=state.unlockCondition;key.unlockBit=state.unlockBit;key.unlockPrompt=state.unlockPrompt;
         if(state.page==mkw::UiPage::OnlineLobby){
             unsigned hash=state.onlineCount;
             for(unsigned i=0;i<state.onlineCount&&i<12;++i){hash=hash*31+state.onlinePlayers[i].driver;for(auto c:state.onlinePlayers[i].name)hash=hash*31+c;}
@@ -1859,13 +1860,14 @@ int main() {
                     }
                 }
                 if(menu.unlockLicenseRequest>=0){
-                    // Yes on a new license's question: every character, vehicle,
+                    // Yes to the unlock question (a new license's, or License
+                    // Settings > Unlock Everything): every character, vehicle,
                     // cup, the mixed karts-and-bikes classes and Mirror
                     // (completion bits 0-52; the staff-roll bits stay clear).
                     const unsigned target=unsigned(menu.unlockLicenseRequest);menu.unlockLicenseRequest=-1;
                     if(target<4&&licenseSaves[target].occupied){
                         auto updated=licenseSaves[target];
-                        for(unsigned bit=0;bit<=52;++bit)updated.unlockFlags[bit/32]|=1u<<(bit%32);
+                        for(unsigned bit=0;bit<mkw::LicenseUnlockBits;++bit)updated.unlockFlags[bit/32]|=1u<<(bit%32);
                         menu.saveFailed=!persistLicense(target,updated);
                         if(!menu.saveFailed){licenseSaves[target]=updated;menu.licenseUnlocks[target]=updated.unlockFlags;}
                         report(menu.saveFailed?"license: unlock all failed to save":"license: everything unlocked");

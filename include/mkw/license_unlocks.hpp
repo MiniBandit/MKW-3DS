@@ -9,6 +9,13 @@ constexpr bool licenseCompleted(const LicenseUnlockFlags& flags,unsigned bit){
 }
 // Retail USA 80550c74/80550e68, tables 8088cda8/8088ce10.
 // Arguments are retail IDs, not the menu's display-order indices.
+// Everything "Unlock Everything" grants (src/main.cpp): bits 0-52, every
+// character, vehicle, cup, the mixed classes and Mirror.
+constexpr unsigned LicenseUnlockBits=53;
+constexpr bool licenseEverythingUnlocked(const LicenseUnlockFlags& flags){
+ for(unsigned bit=0;bit<LicenseUnlockBits;++bit)if(!licenseCompleted(flags,bit))return false;
+ return true;
+}
 constexpr bool licenseCharacterUnlocked(const LicenseUnlockFlags& flags,unsigned character){
  constexpr int bits[]={-1,-1,-1,-1,2,0,-1,-1,-1,-1,-1,-1,3,1,-1,6,-1,7,4,9,5,8,10,11,12,13};
  if(character>=std::size(bits))return false;

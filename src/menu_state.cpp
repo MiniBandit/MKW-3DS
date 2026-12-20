@@ -102,7 +102,7 @@ unsigned MenuState::count()const{
  case UiPage::License:return 4;
  case UiPage::Drift:case UiPage::VSMode:return 3;
  case UiPage::Settings:return settingsCustom?6:SettingsPresetCount+1;
- case UiPage::LicenseSettings:return 8;
+ case UiPage::LicenseSettings:return 9;
  case UiPage::VSRules:return 7;
  case UiPage::BattleRules:return 6;
  case UiPage::Mode:return 4;
@@ -240,6 +240,12 @@ void MenuState::chooseSettingsPreset(unsigned row){
 }
 void MenuState::advance(unsigned ticks){age+=ticks;focusAge+=ticks;uiFocusAdvance(*this,ticks);}
 
+void MenuState::leaveUnlockPrompt(){
+ const bool existing=unlockExisting;unlockPrompt=unlockExisting=false;
+ if(existing){enter(UiPage::LicenseSettings);cursor=8;uiFocusReset(*this);}
+ else enter(UiPage::MainMenu);
+}
+
 void MenuState::enter(UiPage next){
  if((next==UiPage::VSRules||next==UiPage::BattleRules)&&!rulePage())rulesEntry=selection;
  normalize(selection);
@@ -311,7 +317,7 @@ UiAction MenuState::input(UiInput key){
    enter(UiPage::License);cursor=auxiliarySlot();uiFocusReset(*this);break;
   case UiPage::RecordsGeneral:case UiPage::RecordsFavorites:case UiPage::RecordsOther:enter(UiPage::LicenseSettings);break;
   case UiPage::EraseLicense:
-   if(unlockPrompt){unlockPrompt=false;enter(UiPage::MainMenu);break;}
+   if(unlockPrompt){leaveUnlockPrompt();break;}
    enter(UiPage::LicenseSettings);cursor=1;uiFocusReset(*this);break;
   case UiPage::LicenseSettings:enter(UiPage::MainMenu);cursor=7;uiFocusReset(*this);break;
   case UiPage::Mode:enter(UiPage::MainMenu);break;
@@ -457,9 +463,11 @@ UiAction MenuState::input(UiInput key){
   else if(cursor==5)selection.raceTimer=(selection.raceTimer+1)%3;
   else if(cursor==6)selection.mapTurns=!selection.mapTurns;
   else if(cursor==7)selection.rTricks=!selection.rTricks;
+  else if(licenseEverythingUnlocked(unlocks()))unavailable=true;
+  else{unlockPrompt=unlockExisting=true;enter(UiPage::EraseLicense);}
   break;
  case UiPage::EraseLicense:
-  if(unlockPrompt){if(cursor==0)unlockLicenseRequest=int(selection.license);unlockPrompt=false;enter(UiPage::MainMenu);break;}
+  if(unlockPrompt){if(cursor==0)unlockLicenseRequest=int(selection.license);leaveUnlockPrompt();break;}
   if(cursor==0){eraseLicenseRequest=int(selection.license);enter(UiPage::License);}else{enter(UiPage::LicenseSettings);cursor=1;uiFocusReset(*this);}break;
  case UiPage::MainMenu:
   selection.online=cursor==4;

@@ -25,8 +25,8 @@ constexpr float XScale=display::MenuScaleX,YScale=display::MenuScaleY;
 // game's own font glyphs (name_glyph_*). Lower-screen cell sizes match menuChoiceRect.
 bool onlinePage(UiPage page){return page==UiPage::OnlineMenu||page==UiPage::OnlineCode||page==UiPage::OnlineLobby;}
 std::array<float,2> onlineCell(UiPage page){return page==UiPage::OnlineMenu?std::array<float,2>{288,58}:page==UiPage::OnlineCode?std::array<float,2>{78,36}:std::array<float,2>{280,36};}
-// License Settings rows on the lower screen (eight, ending at y 209).
-constexpr float LicenseRowTop=30.f,LicenseRowPitch=22.5f,LicenseRowH=21.f;
+// License Settings rows on the lower screen (nine, ending at y 208.5).
+constexpr float LicenseRowTop=30.f,LicenseRowPitch=20.f,LicenseRowH=18.5f;
 constexpr const char* OnlineAlphabet=" !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]_abcdefghijklmnopqrstuvwxyz";
 constexpr const char* CupNames[]={"Mushroom Cup","Flower Cup","Star Cup","Special Cup","Shell Cup","Banana Cup","Leaf Cup","Lightning Cup"};
 constexpr const char* CourseNames[]={"Luigi Circuit","Moo Moo Meadows","Mushroom Gorge","Toad's Factory","Mario Circuit","Coconut Mall","DK Summit","Wario's Gold Mine","Daisy Circuit","Koopa Cape","Maple Treeway","Grumble Volcano","Dry Dry Ruins","Moonview Highway","Bowser's Castle","Rainbow Road","GCN Peach Beach","DS Yoshi Falls","SNES Ghost Valley 2","N64 Mario Raceway","N64 Sherbet Land","GBA Shy Guy Beach","DS Delfino Square","GCN Waluigi Stadium","DS Desert Hills","GBA Bowser Castle 3","N64 DK's Jungle Parkway","GCN Mario Circuit","SNES Mario Circuit 3","DS Peach Gardens","GCN DK Mountain","N64 Bowser's Castle"};
@@ -474,7 +474,7 @@ public:
   // is preloaded once: the full list ran past the 128-glyph cap, so Settings
   // never loaded "F", "R" or "p" and drew "Opponent Detail: educed".
   const bool preload=!fixed&&transition&&transition->preload;
-  if(preload)value=onlinePage(layout.page)?OnlineAlphabet:"0123456789% Change Miis Erase License LED: Off Items + Events Drifts Brightness Texture Quality High Low Dynamic Shadows On Bloom Opponent Detail Full 800px Mode Minimap 30fps Performance Purist Retro Fidelity Custom (Current) CRT, Map Speedometer Timer Minimal Map: Turns with Kart Fixed";
+  if(preload)value=onlinePage(layout.page)?OnlineAlphabet:"0123456789% Change Miis Erase License LED: Off Items + Events Drifts Brightness Texture Quality High Low Dynamic Shadows On Bloom Opponent Detail Full 800px Mode Minimap 30fps Performance Purist Retro Fidelity Custom (Current) CRT, Map Speedometer Timer Minimal Map: Turns with Kart Fixed R Tricks PSX Unlock Everything Unlocked";
   bool seen[256]{};
   unsigned indices[128]{},count=0;float widths[128]{},total=0;
   for(const unsigned char* ch=reinterpret_cast<const unsigned char*>(value);*ch&&count<128;++ch){
@@ -1059,7 +1059,7 @@ static void composeMenuImpl(const MenuState& s,const UiRaceView& race,std::vecto
  }
  case UiPage::LicenseSettings:{
   // Reuse the original control and game-font text, including the port options.
-  const char* variants[]={"ChangeMii","Delete","ChangeMii","ChangeMii","ChangeMii","ChangeMii","ChangeMii","ChangeMii"};
+  const char* variants[]={"ChangeMii","Delete","ChangeMii","ChangeMii","ChangeMii","ChangeMii","ChangeMii","ChangeMii","ChangeMii"};
   const char* modes[]={"Off","Items","Items + Events","Items + Events + Drifts"};
   char ledLabel[64],brightnessLabel[48];
   std::snprintf(brightnessLabel,sizeof brightnessLabel,"LED Brightness: %u%%",s.selection.ledBrightness);
@@ -1067,8 +1067,9 @@ static void composeMenuImpl(const MenuState& s,const UiRaceView& race,std::vecto
   const char* labels[]={"Change Miis","Erase License",ledLabel,brightnessLabel,s.selection.speedometer?"Speedometer: On":"Speedometer: Off",
                         s.selection.raceTimer==0?"Timer: Off":s.selection.raceTimer==2?"Timer: Full":"Timer: Minimal",
                         s.selection.mapTurns?"Map: Turns with Kart":"Map: Fixed",
-                        s.selection.rTricks?"R Tricks: On":"R Tricks: Off"};
-  for(unsigned i=0;i<8;++i){const auto row=control("LicenseManagementButton",variants[i],i);
+                        s.selection.rTricks?"R Tricks: On":"R Tricks: Off",
+                        licenseEverythingUnlocked(s.unlocks())?"Everything Unlocked":"Unlock Everything"};
+  for(unsigned i=0;i<9;++i){const auto row=control("LicenseManagementButton",variants[i],i);
    c.group(UiMenuRole::Choice,i,row,"license_management_free");c.button("license_management",i,row,labels[i]);}
   // The card displays this license's saved cups; its identity stays separate
   // from whichever driver is currently selected for the next race.
@@ -1502,7 +1503,7 @@ static void composeMenuImpl(const MenuState& s,const UiRaceView& race,std::vecto
   // License Settings) and the runtime font for its words: no rebuild needed.
   if(quit)c.bareTitle("Quit this race?");else c.chrome(s.unlockPrompt?"License Settings":"Erase License?");
   if(s.unlockPrompt){
-   c.screenWords("Start this license with everything unlocked?",160,36,13,0xffffffffu,true,300);
+   c.screenWords(s.unlockExisting?"Unlock everything on this license?":"Start this license with everything unlocked?",160,36,13,0xffffffffu,true,300);
    c.screenWords("Every character, kart, bike, cup and Mirror.",160,52,11,0xc0c0c0ffu,true,300);
   }
   auto yes=control("YesNoButton","Option0"),no=control("YesNoButton","Option1");
@@ -1657,7 +1658,7 @@ MenuRect menuChoiceRect(const UiQuad& q,const MenuState& state){
  case UiPage::BattleRules:return {0,42.f+29.f*i,304,27};
  // Six rows above Back: the five presets and Custom, or Custom's own options.
  case UiPage::Settings:return {12,33.f+29.f*i,296,26};
- // Eight rows (Speedometer, Timer, Map, R Tricks): the last ends at 208, above the Back bar.
+ // Nine rows (Speedometer, Timer, Map, R Tricks, Unlock): the last ends at 208, above the Back bar.
  case UiPage::LicenseSettings:return {12,LicenseRowTop+LicenseRowPitch*i,296,LicenseRowH};
  case UiPage::TeamConfirm:return {52,95,216,48};
  case UiPage::Confirm:return {72,83,176,80};
