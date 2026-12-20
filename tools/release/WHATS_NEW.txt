@@ -1,4 +1,6 @@
 New in 0.8.4:
+3D is back on New 3DS: just push the
+  3D slider up.
 PSX: a new look in Settings, with
   blocky PlayStation-style textures.
 Racing staff ghosts works again.

@@ -1,9 +1,10 @@
 # Changelog
 
-# 0.8.4: PSX look, mods and fixes
+# 0.8.4: 3D is back, PSX look and mods
 
 A quick update for 0.8.0 to 0.8.3: scan the QR code with FBI (this needs the game files that the first start copied to the SD card), or build again with the new builder. Everyone racing online together needs 0.8.4. Riivolution mods and your own loading picture are built in by the builder, so they need a build.
 
+- **Stereoscopic 3D is back** (New 3DS and New 3DS XL): push the 3D slider up for 3D, and down for the sharper 800px picture. 800px Mode has been on by default since 0.8.0 and ignored the slider (#145). The screen can't show both at once, so 800px, its Bloom and the CRT look pause while 3D is on.
 - **PSX look** (Settings page, New 3DS): a preset with the first PlayStation's blocky, unsmoothed textures at 400px and lighter detail. Made by **[CadCaine](https://github.com/CadCaine)**. It is new: its frame rate on consoles isn't measured yet, its look doesn't show in the Settings sample, and after a PSX race the menus' 3D models may keep it. Changing an option in Custom keeps PSX on; choose another preset to turn it off.
 - **Your own loading picture** (also by CadCaine): `python3 tools/set_loading_background.py picture.jpg` before a build shows it on about one race load in ten, `--always` on every one.
 - **Racing a staff ghost** in Time Trials works again: it stopped with "Load Failed: Opponent Graphics" because the ghost's file went to the wrong racer (#121). Watching a replay was not affected.

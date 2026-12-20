@@ -17,6 +17,7 @@ physics, and rendering, audio and menus are written for the 3DS hardware.
 - **All characters and vehicles**, including the unlockables and your own **3DS Miis as drivers**
 - **Four licenses** with saved identities, rules, records and settings
 - **Two-screen menus**, race results and maps, with the Wii's materials, animations, particles and audio restored
+- **Stereoscopic 3D** on New 3DS and New 3DS XL: push the 3D slider up (down shows the sharper 800px picture)
 - **Dynamic shadows** and **notification LED** effects, set per license
 - Distance-based opponent detail, for demanding courses
 - **Online Grand Prix** for up to 12 players: the host's cup, four races, then the award ceremony with everyone's license names. Console to console, no server; on the same Wi-Fi no code at all ([how to play online](docs/ONLINE-TESTING.md))
