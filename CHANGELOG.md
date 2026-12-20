@@ -1,13 +1,17 @@
 # Changelog
 
-# Next release
+# 0.8.4: PSX look, mods and fixes
 
+A quick update for 0.8.0 to 0.8.3: scan the QR code with FBI (this needs the game files that the first start copied to the SD card), or build again with the new builder. Everyone racing online together needs 0.8.4. Riivolution mods and your own loading picture are built in by the builder, so they need a build.
+
+- **PSX look** (Settings page, New 3DS): a preset with the first PlayStation's blocky, unsmoothed textures at 400px and lighter detail. Made by **[CadCaine](https://github.com/CadCaine)**. It is new: its frame rate on consoles isn't measured yet, its look doesn't show in the Settings sample, and after a PSX race the menus' 3D models may keep it. Changing an option in Custom keeps PSX on; choose another preset to turn it off.
+- **Your own loading picture** (also by CadCaine): `python3 tools/set_loading_background.py picture.jpg` before a build shows it on about one race load in ten, `--always` on every one.
 - **Racing a staff ghost** in Time Trials works again: it stopped with "Load Failed: Opponent Graphics" because the ghost's file went to the wrong racer (#121). Watching a replay was not affected.
 - **HOME Menu icon:** the Wii save file's icon (Mario in his kart), made from your disc (#72).
 - **Riivolution mods** (experimental): put a Wii mod in the builder's `mods` folder and build. Mods that replace files work: custom tracks in existing slots, textures, music, character and kart models. Patches to the Wii's code can't apply and are listed as skipped. Choices go in `mods/choices.txt`; a modded game races online only with the same mods (docs/MODS.md, #140).
 - Bikes shrink whole when struck by lightning (or grow with a Mega Mushroom): the front fork stayed full size, most visible on the Flame Runner (#140).
 - **R Tricks option** (License Settings): **Off** leaves R to hopping and drifting, as on the Wii; Y and the D-pad still trick (#140).
-- Thanks to **Bowsercaddye** and **CadCaine** (https://github.com/CadCaine) for helping test.
+- Thanks to **Bowsercaddye** and **CadCaine** for helping test.
 
 # 0.8.3: online Grand Prix
 

@@ -1,9 +1,10 @@
-New in 0.8.3:
-Online is a Grand Prix: four races of
-  the host's cup, then the award
-  ceremony on every console.
-Results and the ceremony show players'
-  license names, not characters.
-A new license can start with
-  everything unlocked.
-This screen is back after updates.
+New in 0.8.4:
+PSX: a new look in Settings, with
+  blocky PlayStation-style textures.
+Racing staff ghosts works again.
+Wii mods that replace files can be
+  built in with the builder.
+R Tricks can be turned off in
+  License Settings.
+Shocked bikes shrink whole.
+New HOME Menu icon.
