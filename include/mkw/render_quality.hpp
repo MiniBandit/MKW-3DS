@@ -80,6 +80,28 @@ struct RenderQuality {
     // The race lower screen's RGBA8 UI atlas is stored as RGBA4 (Old 3DS: 256 KB
     // of VRAM for course textures). DIAG: bottom-rgba8.txt keeps RGBA8.
     bool bottomRgba4=false;
+    // PSX Mode (Settings preset): the 3D world's material samplers go to nearest
+    // filtering at mip level 0 (Texture::sampledGpu), and setPsx lowers the
+    // detail knobs below to the Old 3DS's values (never raising one that is
+    // already lower), restoring them when it is switched off again.
+    bool psx=false;
+    struct PsxSaved{float minScreenRatio,objectLowDistance,boxSparkleRatio;unsigned bloomBlurRounds,particleBudget,kartEffectScreens,animationStep;bool shadowVolumes;};
+    PsxSaved psxSaved{};
+    void setPsx(bool on){
+        if(on==psx)return;
+        if(on){
+            psxSaved={minScreenRatio,objectLowDistance,boxSparkleRatio,bloomBlurRounds,particleBudget,kartEffectScreens,animationStep,shadowVolumes};
+            minScreenRatio=std::max(minScreenRatio,.015f);objectLowDistance=std::min(objectLowDistance,4000.f);
+            boxSparkleRatio=std::max(boxSparkleRatio,.04f);bloomBlurRounds=std::min(bloomBlurRounds,1u);
+            particleBudget=std::min(particleBudget,96u);kartEffectScreens=std::max(kartEffectScreens,2u);
+            animationStep=std::max(animationStep,4u);shadowVolumes=false;
+        }else{
+            minScreenRatio=psxSaved.minScreenRatio;objectLowDistance=psxSaved.objectLowDistance;boxSparkleRatio=psxSaved.boxSparkleRatio;
+            bloomBlurRounds=psxSaved.bloomBlurRounds;particleBudget=psxSaved.particleBudget;kartEffectScreens=psxSaved.kartEffectScreens;
+            animationStep=psxSaved.animationStep;shadowVolumes=psxSaved.shadowVolumes;
+        }
+        psx=on;
+    }
     void setReduced(bool on){
         *this=RenderQuality{};
         if(!on)return;

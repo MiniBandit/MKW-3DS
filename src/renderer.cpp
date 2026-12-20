@@ -211,6 +211,12 @@ void capLevels(C3D_Tex& view,uint8_t cap){
 }
 }
 C3D_Tex* Texture::sampledGpu(){
+    // PSX Mode: nearest filtering at the first level, whatever the chain holds.
+    if(renderQuality().psx){
+        noMipSampler=gpu;noMipSampler.maxLevel=noMipSampler.minLevel=0;
+        C3D_TexSetFilter(&noMipSampler,GPU_NEAREST,GPU_NEAREST);C3D_TexSetFilterMipmap(&noMipSampler,GPU_NEAREST);
+        return &noMipSampler;
+    }
     if(mipCapOn&&mipCap<gpu.maxLevel&&renderQuality().mipmaps){
         noMipSampler=gpu;
         if(stereoSmall&&halvable)noMipSampler.minLevel=1;
@@ -236,6 +242,11 @@ C3D_Tex* Texture::sampledGpu(const MaterialSampler* s,unsigned unit){
     if(!renderQuality().mipmaps||s->minFilter<2)view.minLevel=view.maxLevel=0;
     // 3D: halvable textures start one level down (Texture::stereoSmall).
     if(stereoSmall&&halvable&&renderQuality().mipmaps){view.minLevel=1;view.maxLevel=std::max<u8>(view.maxLevel,1);}
+    // PSX Mode: the material's own filters give way to nearest at level 0.
+    if(renderQuality().psx){
+        C3D_TexSetFilter(&view,GPU_NEAREST,GPU_NEAREST);C3D_TexSetFilterMipmap(&view,GPU_NEAREST);
+        view.minLevel=view.maxLevel=0;
+    }
     capLevels(view,mipCap);
     return &view;
 }

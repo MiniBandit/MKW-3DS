@@ -24,6 +24,16 @@ struct Bytes{
  bool alloc(size_t n){p.reset(new(std::nothrow) uint8_t[n]);return bool(p);}
  void clear(){p.reset();}
 };
+// The alternate picture (loading/race-alt-*.bin, made by tools/set_loading_background.py
+// from assets/loading-screen/alt-background.png) takes the place of the usual one on
+// 1 race load in AltPictureOdds. The system tick at the moment a load begins is
+// jittered by everything that ran before it, so mixing it is random enough.
+constexpr unsigned AltPictureOdds=10;
+bool pickAlternatePicture(){
+ uint64_t t=svcGetSystemTick();
+ t^=t>>29;t*=0x9E3779B97F4A7C15ull;t^=t>>32;
+ return t%AltPictureOdds==0;
+}
 #ifndef MKW_RELEASE
 // DIAG: the loading picture's steps in runtime.log (main thread only: the timer
 // thread must not touch the SD card).
@@ -201,6 +211,9 @@ RaceLoadingPicture::RaceLoadingPicture(){
  // The display mode the menus left: 800px Mode shows 800 columns, 3D two eyes.
  const bool wide=gfxIsWide();
  const char* path=wide?"loading/race-800.bin":"loading/race-400.bin";
+ // Absent unless the builder made one: then every load shows the usual picture.
+ const char* altPath=wide?"loading/race-alt-800.bin":"loading/race-alt-400.bin";
+ if(pack::size(altPath)>=36&&pickAlternatePicture())path=altPath;
  const long size=pack::size(path);
  uint8_t head[36];if(size<36||!pack::readRange(path,0,head,sizeof head)||std::memcmp(head,"MKLQ",4))return;
  uint16_t value[4];std::memcpy(value,head+4,8);std::memcpy(pictureRects.data(),head+12,24);

@@ -1092,7 +1092,7 @@ static void composeMenuImpl(const MenuState& s,const UiRaceView& race,std::vecto
    // what the highlighted row sets.
    const UiSettings shown=s.cursor<SettingsPresetCount?settingsPreset(s.cursor):o;
    char line[96];
-   std::snprintf(line,sizeof line,"%s%s%s, %s textures, %s opponents%s",shown.wide800?"800px":"400px",shown.bloom?", Bloom":"",shown.crt?", CRT":"",
+   std::snprintf(line,sizeof line,"%s%s%s%s, %s textures, %s opponents%s",shown.wide800?"800px":"400px",shown.bloom?", Bloom":"",shown.crt?", CRT":"",shown.psx?", PSX look":"",
                  shown.textureQuality?"Low":"High",shown.opponentDetail?"Low":"Full",shown.minimap60?", Map 60fps":"");
    c.group(UiMenuRole::Content);
    c.screenText(line,200,39,12,0);

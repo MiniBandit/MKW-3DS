@@ -3510,6 +3510,7 @@ int main() {
         quality.halfLargeTextures=quality.reduced||menu.settings.textureQuality!=0;
         quality.racerLod=quality.reduced||racerLodFile||menu.settings.opponentDetail!=0;
         renderer.bloomEnabled=menu.settings.bloom;
+        quality.setPsx(menu.settings.psx);
         quality.bottomInterval=bottomHalfRateForced||(bottomHalfRate&&!menu.settings.minimap60)?2:1;
     };
     applyGameSettings();mkw::UiSettings appliedSettings=menu.settings;

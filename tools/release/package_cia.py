@@ -15,7 +15,7 @@ from package_standalone import SOURCE, stage_assets, digest
 from bootstrap_tools import tools
 import home_menu_art
 RSF=Path(__file__).with_name('mkw-3ds.rsf')
-TITLE='Mario Kart Wii 3DS'  # HOME Menu name
+TITLE='Miccads Build'  # HOME Menu name
 UNIQUE_ID=0xF4B57
 TITLE_ID=0x0004000000000000|UNIQUE_ID<<8
 # Quick updates are the same title with a higher version: installing replaces

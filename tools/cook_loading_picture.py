@@ -16,7 +16,10 @@ layer) while the picture stays on it. The three periods bounce in a wave: a
 of a pixel.
 
 One file per top-screen width: loading/race-400.bin (2D and 3D) and
-loading/race-800.bin (800px Mode). Format (little endian):
+loading/race-800.bin (800px Mode). An optional assets/loading-screen/alt-background.png
+(tools/set_loading_background.py) is cooked the same way to race-alt-400.bin and
+race-alt-800.bin; the game shows it on about 1 race load in 10 (RaceLoadingPicture).
+Format (little endian):
   "MKLQ", u16 width, u16 loop frames, u16 frames per second, u16 0,
   3 x {u16 x, y, w, h}: the logo, "LOADING" and the periods' area (screen
     pixels, y from the top),
@@ -98,9 +101,9 @@ def grey_alpha(im):
     return np.stack([a[..., :3].mean(2).round().astype(np.uint8), a[..., 3]], -1)
 
 
-def cook(width):
+def cook(width, picture='background.png'):
     sx, sy = width / 800, 240 / 480
-    background = Image.open(SOURCES / 'background.png').convert('RGB').resize((width, 240), Image.Resampling.LANCZOS)
+    background = Image.open(SOURCES / picture).convert('RGB').resize((width, 240), Image.Resampling.LANCZOS)
     logo = Image.open(LOGO).convert('RGBA')
     logo = logo.crop(logo.getbbox())
     logo = resize(logo, (LOGO_W * sx, LOGO_W * logo.height / logo.width * sy))
@@ -140,12 +143,17 @@ def main():
             old.unlink()
         return
     OUT.mkdir(parents=True, exist_ok=True)
+    alternate = (SOURCES / 'alt-background.png').is_file()
     for width in (400, 800):
-        data = cook(width)
-        target = OUT / f'race-{width}.bin'
-        if not target.is_file() or target.read_bytes() != data:
-            target.write_bytes(data)
-        print(f'race loading picture {width}: {len(data)} bytes')
+        for name, picture, wanted in (('race', 'background.png', True), ('race-alt', 'alt-background.png', alternate)):
+            target = OUT / f'{name}-{width}.bin'
+            if not wanted:
+                target.unlink(missing_ok=True)
+                continue
+            data = cook(width, picture)
+            if not target.is_file() or target.read_bytes() != data:
+                target.write_bytes(data)
+            print(f'{name} loading picture {width}: {len(data)} bytes')
 
 
 if __name__ == '__main__':
