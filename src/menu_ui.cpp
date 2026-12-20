@@ -1082,7 +1082,7 @@ static void composeMenuImpl(const MenuState& s,const UiRaceView& race,std::vecto
   const char* variants[]={"Rumble","Network","ChannelInstall","ChannelInstall","ChannelInstall","ChannelInstall"};
   const auto& o=s.settings;char captions[6][40];
   if(!s.settingsCustom){
-   // Three presets and Custom (its own page of every option). The values'
+   // Five presets and Custom (its own page of every option). The values'
    // preset (or Custom) is marked.
    const unsigned current=settingsPresetOf(o);
    for(unsigned i=0;i<=SettingsPresetCount;++i)
@@ -1655,8 +1655,8 @@ MenuRect menuChoiceRect(const UiQuad& q,const MenuState& state){
  case UiPage::BattleStage:return {12,34.f+35.f*i,296,30};
  case UiPage::VSRules:return {0,32.f+27.f*i,304,25};
  case UiPage::BattleRules:return {0,42.f+29.f*i,304,27};
- // Custom's six rows above Back, or the five preset rows, spaced wider.
- case UiPage::Settings:return state.settingsCustom?MenuRect{12,33.f+29.f*i,296,26}:MenuRect{12,33.f+34.f*i,296,28};
+ // Six rows above Back: the five presets and Custom, or Custom's own options.
+ case UiPage::Settings:return {12,33.f+29.f*i,296,26};
  // Eight rows (Speedometer, Timer, Map, R Tricks): the last ends at 208, above the Back bar.
  case UiPage::LicenseSettings:return {12,LicenseRowTop+LicenseRowPitch*i,296,LicenseRowH};
  case UiPage::TeamConfirm:return {52,95,216,48};
