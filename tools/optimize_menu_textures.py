@@ -2,7 +2,7 @@
 """Fit cooked menu UI textures to the 3DS top screen, then LZ11-compress them.
 
 The Wii layouts are authored on a 608x456 canvas; the 3DS shows them at
-400x225, so cooked RGBA8 sprites were sampled down ~0.66x0.49 by bilinear
+400x240, so cooked RGBA8 sprites are sampled down ~0.66x0.53 by bilinear
 filtering without mipmaps. This pass resamples each sprite once (premultiplied
 alpha, Lanczos) to the largest size the production composer ever draws it at
 (measured by tools/menu_sprite_scales.cpp over every page, cursor, selection,
@@ -14,12 +14,15 @@ Outputs: textures/ui_*.t3x (LZ11), and the u/v (sprites) and atlas/slice UVs in
 include/mkw/menu_assets.hpp. Re-running is idempotent; cook_menu_ui.py runs it
 after regenerating menu_assets.hpp.
 """
-import argparse, hashlib, json, math, os, re, shutil, subprocess
-from concurrent.futures import ThreadPoolExecutor
+import argparse, hashlib, json, math, os, re, subprocess
+from concurrent.futures import ProcessPoolExecutor
+import multiprocessing
+SPAWN = multiprocessing.get_context('spawn')  # the same on every OS; fork with threads alive can hang
 from pathlib import Path
 import numpy as np
 from PIL import Image
 from devkitpro import tool
+import tex3ds_cache
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / 'sd-card/3ds/mkw-3ds'
@@ -32,34 +35,10 @@ def pow2(n):
     return max(8, 1 << (max(1, n) - 1).bit_length())
 
 
-SHIPPED = ROOT / 'tools/menu_sprite_scales.json'
-
-
 def measure():
-    # The measurement depends on the menu code and the converted USA menu files.
-    # Player builds use the shipped tools/menu_sprite_scales.json on every OS,
-    # so Mac and Windows convert the same textures and a later menu code change
-    # (a quick update) does not change the converted files. Developers measure
-    # afresh with clang++ and MKW_UPDATE_SPRITE_SCALES=1, which refreshes it.
-    measuring = os.environ.get('MKW_UPDATE_SPRITE_SCALES') == '1'
-    if not measuring or not shutil.which('clang++'):
-        if not SHIPPED.is_file():
-            raise SystemExit('tools/menu_sprite_scales.json is missing (measure with clang++ and MKW_UPDATE_SPRITE_SCALES=1)')
-        print('using the shipped menu sprite measurements', flush=True)
-        # Later steps (tools/pack_menu_assets.py) read the measurement from build/.
-        out = ROOT / 'build/host-tools/sprite-scales.json'
-        out.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(SHIPPED, out)
-        return json.loads(SHIPPED.read_text())
-    exe = ROOT / 'build/host-tools/menu_sprite_scales'
-    exe.parent.mkdir(parents=True, exist_ok=True)
-    sources = ['tools/menu_sprite_scales.cpp', 'src/menu_ui.cpp', 'src/menu_state.cpp', 'src/menu_transition.cpp',
-               'src/menu_focus.cpp', 'src/menu_index.cpp', 'src/menu_text_motion.cpp']
-    subprocess.run(['clang++', '-std=c++2b', '-O2', '-I' + str(ROOT / 'include'), '-o', str(exe),
-                    *[str(ROOT / s) for s in sources]], check=True)
     out = ROOT / 'build/host-tools/sprite-scales.json'
-    subprocess.run([str(exe), str(out)], check=True)
-    shutil.copyfile(out, SHIPPED)
+    if not out.is_file():
+        raise FileNotFoundError('Compile and run tools/menu_sprite_scales.cpp manually to prepare '+str(out))
     return json.loads(out.read_text())
 
 
@@ -74,22 +53,38 @@ def encode(image, name):
     png = WORK / (name + '.png')
     image.save(png)
     target = ASSETS / 'textures' / (name + '.t3x')
-    subprocess.run([TEX3DS, '-f', 'rgba8', '-z', 'lz11', '-o', str(target), str(png)], check=True,
-                   stdout=subprocess.DEVNULL)
+    tex3ds_cache.run([TEX3DS, '-f', 'rgba8', '-z', 'lz11', '-o', str(target), str(png)], check=True,
+                     stdout=subprocess.DEVNULL)
     return target.stat().st_size
+
+
+# Stripe backgrounds drawn by menuStripeSlices; their PNGs are already wrapped
+# one row down (menu_background_texture.py), so content starts at row 1.
+STRIPES = ('background', 'background_lines', 'background_option')
 
 
 def fit_sprite(key, record, screen):
     source = ASSETS / record['path'].replace('.t3x', '.png')
     width, height = record.get('rasterWidth', record['width']), record.get('rasterHeight', record['height'])
     with Image.open(source) as padded:
-        content = padded.convert('RGBA').crop((0, 0, width, height))
+        top = 1 if key in STRIPES else 0
+        content = padded.convert('RGBA').crop((0, top, width, height + top))
     target = (width, height)
     if screen:
         target = (min(width, max(1, math.ceil(screen[0]))), min(height, max(1, math.ceil(screen[1]))))
     content = resample(content, target)
     canvas = Image.new('RGBA', (pow2(target[0]), pow2(target[1])))
-    canvas.paste(content, (0, 0))
+    if key in STRIPES and pow2(target[1] + 1) == canvas.height:
+        # The scrolling stripes (MenuRenderer: V + 1/texture height) wrap: one
+        # content row before the content and the rest of the padding filled
+        # periodically, as menu_background_texture.py cooks them, and across
+        # the padded width. Without it the wrap point samples empty texels.
+        for y in range(canvas.height):
+            row = content.crop((0, (y - 1) % target[1], target[0], (y - 1) % target[1] + 1))
+            for x in range(0, canvas.width, target[0]):
+                canvas.paste(row, (x, y))
+    else:
+        canvas.paste(content, (0, 0))
     size = encode(canvas, record['name'])
     return {'u': target[0] / canvas.width, 'v': target[1] / canvas.height, 'texture': list(canvas.size),
             'content': list(target), 'bytes': canvas.width * canvas.height * 4, 'file': size,
@@ -152,6 +147,14 @@ def fit_atlas(key, record, slices, screen):
             'sourceBytes': width * height * 4}
 
 
+def fit_sprite_job(job):
+    return fit_sprite(*job)
+
+
+def fit_atlas_job(job):
+    return fit_atlas(*job)
+
+
 def rewrite_header(sprites, atlases, slice_uvs):
     text = HEADER.read_text()
     head, rest = text.split('inline constexpr UiSpriteInfo UiSprites[]={\n', 1)
@@ -159,6 +162,9 @@ def rewrite_header(sprites, atlases, slice_uvs):
     lines = body.split('\n')
     pattern = re.compile(r'^\{"([^"]+)","(textures/[^"]+)",([-\d.]+)f,([-\d.]+)f,([-\d.]+)f,([-\d.]+)f,(.*)$')
     for n, line in enumerate(lines):
+        # Variable-name glyphs are independently cooked at native font size.
+        if line in ("#include <mkw/menu_name_glyphs.hpp>","#include <mkw/battle_menu_text.inc>","#include <mkw/menu_record_text.inc>","#include <mkw/menu_footer_text.inc>"):
+            continue
         m = pattern.match(line)
         if not m:
             raise ValueError('Unexpected UiSprites row: ' + line[:80])
@@ -192,7 +198,7 @@ def rewrite_header(sprites, atlases, slice_uvs):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--jobs', type=int, default=8)
+    p.add_argument('--jobs', type=int, default=os.cpu_count() or 1)
     a = p.parse_args()
     WORK.mkdir(parents=True, exist_ok=True)
     manifest = json.loads((ASSETS / 'models/menu-ui.json').read_text())
@@ -212,9 +218,38 @@ def main():
     for index, s in enumerate(slices):
         by_atlas[s['key']].append((index, s))
     used = [k for k in screen if k in records and k not in by_atlas]
-    with ThreadPoolExecutor(max_workers=a.jobs) as pool:
-        sprite_results = dict(zip(used, pool.map(lambda k: fit_sprite(k, records[k], screen[k]), used)))
-        atlas_results = dict(zip(atlas_keys, pool.map(lambda k: fit_atlas(k, records[k], by_atlas[k], screen.get(k)), atlas_keys)))
+    # Identical style variants can share one texture path. Fit the shared
+    # image once at the largest required size and propagate its UVs to every
+    # alias, including aliases selected only by animated font materials.
+    aliases = {}
+    for key, record in records.items():
+        if key not in by_atlas:
+            aliases.setdefault(record['path'], []).append(key)
+    shared = {}
+    for keys in aliases.values():
+        requested = [k for k in keys if k in used]
+        if not requested:
+            continue
+        leader = requested[0]
+        shared[leader] = keys
+        screen[leader] = [max(screen[k][axis] for k in requested) for axis in range(2)]
+    used = list(shared)
+    sprite_jobs = [(k, records[k], screen[k]) for k in used]
+    atlas_jobs = [(k, records[k], by_atlas[k], screen.get(k)) for k in atlas_keys]
+    # Processes, not threads: the Python and Pillow work holds the GIL.
+    # map keeps input order. Windows allows at most 61 workers.
+    jobs = max(1, min(a.jobs, 61))
+    if jobs == 1:
+        sprite_results = dict(zip(used, map(fit_sprite_job, sprite_jobs)))
+        atlas_results = dict(zip(atlas_keys, map(fit_atlas_job, atlas_jobs)))
+    else:
+        with ProcessPoolExecutor(max_workers=jobs, mp_context=SPAWN) as pool:
+            atlases = pool.map(fit_atlas_job, atlas_jobs)
+            sprite_results = dict(zip(used, pool.map(fit_sprite_job, sprite_jobs, chunksize=max(1, len(used) // (jobs * 8)))))
+            atlas_results = dict(zip(atlas_keys, atlases))
+    for leader, keys in shared.items():
+        for key in keys:
+            sprite_results[key] = sprite_results[leader]
     slice_uvs = {}
     for result in atlas_results.values():
         slice_uvs.update(result.pop('uvs'))

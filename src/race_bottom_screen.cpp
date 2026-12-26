@@ -1,6 +1,16 @@
 // Race bottom screen: see include/mkw/race_bottom_screen.hpp and docs/BOTTOM_SCREEN.md.
 #include <mkw/race_bottom_screen.hpp>
+#include <mkw/render_quality.hpp>
+#include <mkw/native_mii_portrait.hpp>
 #include <mkw/race_map_assets.hpp>
+#include <mkw/battle_map_assets.hpp>
+#include <mkw/map_object_assets.hpp>
+#include <mkw/course_catalog.hpp>
+#include <game/field/ObjectDrivableDirector.hh>
+#include <game/field/obj/ObjectTownBridge.hh>
+#include <game/field/obj/ObjectTwistedWay.hh>
+#include <game/field/obj/ObjectEscalator.hh>
+#include <game/field/obj/ObjectVolcanoPiece.hh>
 #include <mkw/race_grid.hpp>
 #include <mkw/race_items.hpp>
 #include <mkw/renderer.hpp>
@@ -12,18 +22,29 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <mkw/hud_feedback.hpp>
+#include <mkw/diag.hpp>
+#include <mkw/loading_screen.hpp>
+#include <atomic>
+#include <cstring>
+#include <game/kart/KartAction.hh>
 #include <new>
 namespace mkw {
 namespace {
 constexpr float ScreenW=320.f,ScreenH=240.f;
-// The standings column (left) and the map (the rest), as the user asked; the
-// map follows the player at its centre, Mario Kart 7's framing.
-constexpr float Column=82.f,MapX=Column,MapW=ScreenW-Column,MapCX=MapX+MapW*.5f,MapCY=ScreenH*.5f;
-// Standings rows: the Wii result board's bar (78x19, baked), 12 rows that
-// fill the screen's height (1 px apart); in each, the position, then the
-// face and the held item at 17 px.
-constexpr float RowTop=1.f,RowPitch=20.f,RowX=2.f,RowH=19.f;
-constexpr float OrdinalX=3.f,FaceX=32.f,ItemX=56.f,RowIcon=17.f;
+// The map fills the screen, centred on the player (Mario Kart 7's framing).
+constexpr float MapCY=ScreenH*.5f;
+// Standings: 12 boxes over the map's left edge (RaceMapUi rows: the menus'
+// selected-button frame, 19 px), 1 px of map above the first and below the
+// last, the rest shared out as 0-1 px gaps; each row snaps to a whole pixel.
+// They slide in from RowSlide px left of the screen at GO.
+// DIAG rows-margin.txt overrides the margin (pixels, e.g. 0.5).
+constexpr float RowX=2.f,RowSlide=86.f;
+static float rowMargin=1.f;
+inline float rowY(float row){
+    const float pitch=(ScreenH-2*rowMargin-RaceMapUi.rowH)/11.f;
+    return std::floor(rowMargin+row*pitch+.5f);
+}
 // Retail CtrlRace2DMapCharacter (USA 0x807E1620/0x807E1B20): the face pane is
 // 32 x 1.6 layout units, scaled 0.8 for the local racer and 0.6 for the
 // others; the two black shadow copies 2.0/1.6 of it, 1.5 units either side;
@@ -31,39 +52,63 @@ constexpr float OrdinalX=3.f,FaceX=32.f,ItemX=56.f,RowIcon=17.f;
 constexpr float Unit=240.f/456.f;
 constexpr float FaceUnits=32.f*1.6f;
 constexpr float LocalScale=.8f,LocalShadowScale=.85f,OtherScale=.6f,OtherShadowScale=.65f;
-constexpr uint32_t OtherAlpha=160;
+// All racer portraits are opaque (Dad's HW09 layout policy).
 // Searchlight (light pane, origin bottom centre): 60x64 x 1.2, pane scale 0.8, alpha 0xB4.
 constexpr float LightW=60.f*1.2f*.8f*Unit,LightH=64.f*1.2f*.8f*Unit;
 constexpr uint32_t LightColor=0xffff00b4u;
-// CtrlRaceTime at the top right, the retail layout uniformly scaled: 0.75
-// draws its 32-unit digits at the atlas's 24 px. The TIME pane's left half is
-// transparent, so the visible timer spans x 113-316, clear of the standings.
-constexpr float TimerScale=.75f,TimerRight=316.f,TimerTop=4.f;
+// CtrlRaceTime's digits at the top right, the retail layout uniformly scaled:
+// 21/32 draws its 32-unit digits at the atlas's 21 px; no TIME label.
+constexpr float TimerRight=316.f,TimerTop=4.f;
+// DIAG timer-scale.txt overrides it for comparisons.
+static float TimerScale=21.f/32.f;
 // fn_1_2DBB6C (USA 0x807E2674) with flag 0: the HUD slot colour on top, then
 // +(40,130,40) clamped per lower corner, cumulatively.
 constexpr uint32_t TimerGold[4]={0xe8d400ffu,0xe8d400ffu,0xffff28ffu,0xffff50ffu};
 constexpr float MarkerSize=13.f;
 float smooth(float t){t=std::clamp(t,0.f,1.f);return t*t*(3.f-2.f*t);}
 }
-static_assert(RaceBottomScreen::QuadCapacity==220&&RaceBottomScreen::QuadCapacity<=unsigned(Renderer::BottomQuadCapacity),
+static_assert(RaceBottomScreen::QuadCapacity==276&&RaceBottomScreen::QuadCapacity<=unsigned(Renderer::BottomQuadCapacity),
               "every quad a frame can add fits the renderer's bottom sprite region");
 
 struct RaceBottomScreen::Impl {
-    Texture map,overview,atlas;
+    Texture map,overview,atlas,objects,mii;
+    // The UI atlas's rectangles.
+    const RaceMapAtlas* ui=&RaceMapUi;
+    // The local outline drawn from the face in a team colour: its own draw
+    // (colour0 white), at this index of the overlay batch.
+    unsigned outline=~0u;
+    NativeMii miiIdentity{};
+    Renderer::MaterialQuad miiQuads[2][2]{};bool miiMap=false,miiRow=false;
     unsigned course=~0u;
     bool target=false;
     std::unique_ptr<Renderer::MaterialQuad[]> quads; // 2 x QuadCapacity, alternating per frame
     // Animation state (60 Hz ticks).
     uint32_t lastTick=0;bool started=false;
     float blend=0;bool overviewWanted=false;     // 0 detailed .. 1 whole course
+    float timerSlide=-1.f;
     float standings=0;                           // slide-in 0..1
     std::array<float,12> row{};bool rowsSet=false;
     unsigned roulette=0;
+    unsigned skippedFrames=0; // DIAG: frames left alone at 30 Hz (skipRace)
+    // Race frames whose quads equal the last shown frame's keep the lower
+    // LCD's picture: no draw, no clear, no transfer (A/B: no-race-bottom-keep.txt).
+    // The race's 2D lower screen binds no depth buffer (A/B: no-bottom-depth-off.txt).
+    bool depthOff=true;
+    // Its depth buffer only exists as the top LCD's, borrowed by the intro's
+    // 3D lower view (A/B: no-bottom-depth-free.txt).
+    bool depthFree=true;
+    bool keep=true,shownValid=false;uint64_t shownHash=0;uint32_t shownSerial=0;unsigned shownApt=0,shownScopes=0;
+    unsigned keptFrames=0,drawnFrames=0;uint32_t miiGeneration=0;
+    // The composed frame's draws (compose -> submit).
+    struct Batches {unsigned fills=0,mapFirst=0,mapCount=0,objectFirst=0,objectCount=0,overlayFirst=0,overlayCount=0,
+                    topFirst=0,topCount=0,fadeFirst=0,mii=0,outline=~0u;const Texture* mapTexture=nullptr;bool covered=false,atlas=false;} b;
     // One frame's quads, in three in-place batches.
     Renderer::MaterialQuad* base=nullptr;unsigned count=0;
+    // recordingFrame()'s parity: this frame's half of quads and miiQuads.
+    unsigned half=0;
     bool add(const RaceMapRect& r,float x0,float y0,float x1,float y1,uint32_t color=0xffffffffu,bool mirrorU=false,bool mirrorV=false){
         if(count>=QuadCapacity||!r.w)return false;
-        const float aw=RaceMapAtlasSize[0],ah=RaceMapAtlasSize[1];
+        const float aw=ui->size[0],ah=ui->size[1];
         float u0=r.x/aw,u1=(r.x+r.w)/aw,v0=r.y/ah,v1=(r.y+r.h)/ah;
         if(mirrorU)std::swap(u0,u1);
         if(mirrorV)std::swap(v0,v1);
@@ -76,7 +121,7 @@ struct RaceBottomScreen::Impl {
     // A quad with free corners (TL, TR, BL, BR) over atlas rectangle r.
     bool addCorners(const RaceMapRect& r,const float (&x)[4],const float (&y)[4],uint32_t color){
         if(count>=QuadCapacity||!r.w)return false;
-        const float aw=RaceMapAtlasSize[0],ah=RaceMapAtlasSize[1];
+        const float aw=ui->size[0],ah=ui->size[1];
         const float u0=r.x/aw,u1=(r.x+r.w)/aw,v0=r.y/ah,v1=(r.y+r.h)/ah;
         auto& q=base[count++];
         for(unsigned k=0;k<4;++k){q.x[k]=x[k];q.y[k]=y[k];q.color[k]=color;}
@@ -85,16 +130,96 @@ struct RaceBottomScreen::Impl {
     }
 };
 
+const Texture* RaceBottomScreen::miiPortrait() const{return impl_->mii.ready?&impl_->mii:nullptr;}
+
+bool RaceBottomScreen::setMiiPortrait(Renderer& renderer,const NativeMii& identity){
+ if(impl_->mii.ready&&impl_->miiIdentity==identity)return true;
+ renderer.waitForGpu();impl_->mii=Texture{};std::vector<uint8_t> rgba;
+ ++impl_->miiGeneration;
+ if(!composeNativeMiiPortrait(identity,64,rgba)||!impl_->mii.initRgba8(64,64,rgba.data(),rgba.size()))return false;
+ impl_->miiIdentity=identity;return true;
+}
+
 void fillBottomView(BottomView& v,const RaceGrid& grid,const RaceItems& items,bool introActive,uint32_t tick,float leaveFade){
     namespace K=Kinoko;
+    const auto previousObjects=v.mapObject;
+    const unsigned previousCount=v.mapObjects,previousCourse=v.mapCourse,previousTick=v.tick;
     v=BottomView{};
     auto* race=K::System::RaceManager::Instance();
     const auto& scenario=K::System::RaceConfig::Instance()->raceScenario();
+    v.mirror=scenario.mirror;
+    v.timeTrial=scenario.gameMode==K::System::RaceConfig::Scenario::GameMode::Time_Trial;
+    // Snapshot live physical transforms, independent of the upper camera's culling.
+    // No scene pointers survive this call (restart/unload cannot leave stale actors).
+    unsigned mapCourse=~0u;
+    for(unsigned i=0;i<std::size(Courses);++i)if(Courses[i].id==scenario.course){mapCourse=i;break;}
+    v.mapCourse=mapCourse;
+    const auto objectArt=mapObjectAtlas(mapCourse);
+    const bool reuseMap=previousCourse==mapCourse&&tick>=previousTick&&tick/3==previousTick/3;
+    if(reuseMap){v.mapObject=previousObjects;v.mapObjects=previousCount;}
+    else if(objectArt.count)if(const auto* director=K::Field::ObjectDrivableDirector::Instance()){
+        for(const auto* object:director->objects()){
+            const auto* geo=object->mapObj();
+            const unsigned id=unsigned(object->id());
+            // DCPillar also registers a stationary collision base with the same id.
+            if(id==0x208&&!(object->loadFlags()&1))continue;
+            if((id==0x1fc||id==0x20d)&&!static_cast<const K::Field::ObjectVolcanoPiece*>(object)->mapRoadPresent())continue;
+            const bool bridge=id==0x1ff;
+            unsigned state=0;
+            auto matrix=object->transform();
+            if(bridge&&geo){
+                const float frame=static_cast<const K::Field::ObjectTownBridge*>(object)->animationFrame();
+                state=unsigned(std::clamp(std::lround(frame*15.f/89.f),0l,15l))+(geo->rot().y<0?16:0);
+                matrix.makeRT(geo->rot()*(3.14159265358979323846f/180.f),object->pos());
+            }
+            const bool racing= race&&race->isStageReached(K::System::RaceManager::Stage::Race);
+            const unsigned timer=race?race->timer():0;
+            if(id==0x1fe){
+                const auto* road=static_cast<const K::Field::ObjectTwistedWay*>(object);
+                const unsigned frame=racing?timer:road->introTimer()-1;
+                state=(frame%120)/3;
+            }else if(id==0x202){state=((racing?timer:0)%160)/3;}
+            else if(id==0x25e){
+                const float phase=static_cast<const K::Field::ObjectEscalator*>(object)->stepFactor();
+                state=std::min(19u,unsigned(std::max(0.f,phase)));
+                // The atlas animates within the fixed landing footprint. Remove
+                // the tread-loop offset so its wrap cannot move the whole tile.
+                const auto shift=matrix.multVector33({0.f,10.f*phase,-30.f*phase});
+                matrix.makeRT(object->rot(),object->pos()-shift);
+            }
+            else if(id==0x208&&geo){
+                state=unsigned(std::clamp(std::lround(object->rot().x*(180.f/3.14159265358979323846f)/5.f),0l,24l));
+                matrix.makeRT(geo->rot()*(3.14159265358979323846f/180.f),object->pos());
+            }else if(id==0x209&&geo){
+                const float rise=object->pos().y-geo->pos().y;
+                state=unsigned(std::clamp(std::lround(rise*15.f/std::max(1u,unsigned(geo->setting(1)))),0l,15l));
+            }
+            for(unsigned a=0;a<objectArt.count;++a){
+                const auto& art=objectArt.art[a];
+                if(state!=art.state||unsigned(object->id())!=art.id||(art.variant>=0&&(!geo||geo->setting(id==0x209?1:0)!=unsigned(art.variant))))continue;
+                if(v.mapObjects>=v.mapObject.size())break;
+                auto& out=v.mapObject[v.mapObjects++];out.art=a;
+                const auto& scale=object->scale();
+                for(unsigned k=0;k<4;++k){
+                    const K::EGG::Vector3f local{(k&1?art.x1:art.x0)*scale.x,art.height*scale.y,(k&2?art.z1:art.z0)*scale.z};
+                    const auto p=matrix.multVector(local);
+                    out.x[k]=p.x;out.z[k]=p.z;out.height+=p.y*.25f;
+                }
+                break;
+            }
+        }
+        std::sort(v.mapObject.begin(),v.mapObject.begin()+v.mapObjects,[](const auto& a,const auto& b){return a.height<b.height;});
+    }
+
     v.racers=std::min(grid.count(),12u);
     for(unsigned i=0;i<v.racers;++i){
         const auto& p=K::Kart::KartObjectManager::Instance()->object(i)->pos();
         auto& r=v.racer[i];r.x=p.x;r.z=p.z;r.local=i==0;
-        r.character=uint8_t(std::min<unsigned>(unsigned(scenario.players[i].character),23));
+        const auto* kart=K::Kart::KartObjectManager::Instance()->object(i);const auto* action=kart->action();
+        const int damage=int(action->currentAction());
+        if(kart->status().onBit(K::Kart::eStatus::InAction)&&((damage>=0&&damage<=11)||damage==17))r.hitAngle=mapHitAngle(action->frame());
+        r.team=scenario.teams?RaceTeam(scenario.players[i].team):RaceTeam::None;
+        r.character=uint8_t(scenario.players[i].character);
         r.rank=uint8_t(std::clamp(grid.rank(i),1u,12u));
         // The item window's picture (CtrlRaceItemWindow): a spinning roulette's
         // icon, else the held item; a Triple Mushroom shows its count (19 = two).
@@ -107,8 +232,9 @@ void fillBottomView(BottomView& v,const RaceGrid& grid,const RaceItems& items,bo
         }
     }
     {const auto& f=K::Kart::KartObjectManager::Instance()->object(0)->move()->smoothedForward();v.headingX=f.x;v.headingZ=f.z;}
-    for(const auto& a:items.actors()){
-        if(!a.active||v.items>=v.item.size())continue;
+    items.forEachActorSlotRead([&](unsigned slot){
+        const auto& a=items.actors()[slot];
+        if(!a.active||v.items>=v.item.size())return true;
         int marker=-1;
         if(a.explosion)marker=a.kind==ItemKind::BlueShell?int(BottomMarker::BlastBlue):a.kind==ItemKind::Bobomb?int(BottomMarker::BlastRed):-1;
         else if(a.kind==ItemKind::Banana)marker=int(BottomMarker::Banana);
@@ -117,70 +243,103 @@ void fillBottomView(BottomView& v,const RaceGrid& grid,const RaceItems& items,bo
         else if(a.kind==ItemKind::BlueShell)marker=int(BottomMarker::SpinyShell);
         else if(a.kind==ItemKind::Bobomb)marker=int(BottomMarker::Bobomb);
         else if(a.kind==ItemKind::FakeBox)marker=int(BottomMarker::FakeBox);
-        if(marker<0)continue;
+        if(marker<0)return true;
         const auto p=a.visualPosition();auto& it=v.item[v.items++];
         it.x=p.x;it.z=p.z;it.marker=uint8_t(marker);it.radius=a.radius; // a blast's live retail radius
-    }
+        return true;
+    });
     const unsigned stage=unsigned(race->stage());
     const auto& me=race->player(0);
     const auto& timer=me.finished()?me.raceTimer():race->timerManager().currentTimer();
     v.milliseconds=uint32_t(timer.min)*60000u+uint32_t(timer.sec)*1000u+uint32_t(timer.mil);
     // CtrlRaceTime shows with the HUD from the countdown; Mario Kart 7 shows
     // its standings once the race has started.
-    v.timerVisible=!introActive&&stage>=1;v.standingsVisible=!introActive&&stage>=2;v.tick=tick;
+    v.timerVisible=!introActive&&stage>=1;v.standingsVisible=!v.timeTrial&&!introActive&&stage>=2;v.tick=tick;
     // Both screens go black together when leaving after the race (Mario Kart 7).
     v.fade=std::clamp(leaveFade,0.f,1.f);
 }
 
-RaceBottomScreen::RaceBottomScreen():impl_(std::make_unique<Impl>()){}
-RaceBottomScreen::~RaceBottomScreen()=default;
+namespace {
+// The HOME Menu, sleep and the like may change what the lower LCD shows.
+std::atomic<unsigned> aptEvents{0};
+void countAptEvent(APT_HookType,void*){aptEvents.fetch_add(1,std::memory_order_relaxed);}
+aptHookCookie aptCookie;
+}
+
+RaceBottomScreen::RaceBottomScreen():impl_(std::make_unique<Impl>()){aptHook(&aptCookie,countAptEvent,nullptr);}
+RaceBottomScreen::~RaceBottomScreen(){aptUnhook(&aptCookie);}
 bool RaceBottomScreen::active() const {return impl_->target;}
+
+static bool sdFile(const char* name){
+    char path[96];std::snprintf(path,sizeof path,"sdmc:/3ds/mkw-3ds/%s",name);
+    FILE* f=std::fopen(path,"rb");if(f)std::fclose(f);return f!=nullptr;
+}
 
 bool RaceBottomScreen::load(Renderer& renderer,unsigned course){
     auto& m=*impl_;
-    if(course>=RaceMapCourses.size()){unload(renderer);return false;}
+    rowMargin=1.f;TimerScale=21.f/32.f;
+#ifndef MKW_RELEASE
+    if(FILE* f=std::fopen("sdmc:/3ds/mkw-3ds/timer-scale.txt","r")){float v;if(std::fscanf(f,"%f",&v)==1&&v>=.3f&&v<=1.f)TimerScale=v;std::fclose(f);}
+    if(FILE* f=std::fopen("sdmc:/3ds/mkw-3ds/rows-margin.txt","r")){float v;if(std::fscanf(f,"%f",&v)==1&&v>=0&&v<=8)rowMargin=v;std::fclose(f);}
+#endif
+    // A/B files are read once a session (three SD opens per race load otherwise).
+    static const bool noKeep=sdFile("no-race-bottom-keep.txt"),noDepthOff=sdFile("no-bottom-depth-off.txt"),noDepthFree=sdFile("no-bottom-depth-free.txt");
+    endRace();m.keep=!noKeep;m.depthOff=!noDepthOff;m.depthFree=!noDepthFree;
+    const auto* art=raceMapCourse(course);
+    if(!art){unload(renderer);return false;}
     if(m.target&&m.course==course){
         // A restart of the same race: reset the presentation, keep the textures.
-        m.started=false;m.blend=0;m.overviewWanted=false;m.standings=0;m.rowsSet=false;
+        m.started=false;m.blend=course>=32?1.f:0.f;m.overviewWanted=course>=32;m.standings=0;m.timerSlide=-1.f;m.rowsSet=false;
         return true;
     }
     unload(renderer);
     if(!renderer.enableBottom())return false;
+    // Before the course textures take the VRAM that is left.
+    renderer.shareBottomDepth(m.depthFree);
     m.target=true;m.course=course;
     m.quads.reset(new(std::nothrow) Renderer::MaterialQuad[2*QuadCapacity]);
     if(!m.quads){unload(renderer);return false;}
-    const auto& c=RaceMapCourses[course];
-    renderer.loadVramTexture(m.atlas,RaceMapAtlasTexture);
-    renderer.loadVramTexture(m.map,c.texture);
+    const auto& c=*art;
+    m.ui=&RaceMapUi;
+    renderer.loadVramTexture(m.atlas,RaceMapUi.texture,GPU_CLAMP_TO_EDGE,renderQuality().bottomRgba4);
+    if(course<32)renderer.loadVramTexture(m.map,c.texture);
     renderer.loadVramTexture(m.overview,c.overview);
-    m.started=false;m.blend=0;m.overviewWanted=false;m.standings=0;m.rowsSet=false;
+    if(course>=32&&(!m.atlas.ready||!m.overview.ready)){unload(renderer);return false;}
+    const auto objectArt=mapObjectAtlas(course);
+    if(objectArt.texture&&!renderer.loadVramTexture(m.objects,objectArt.texture))
+        std::fprintf(stderr,"minimap object atlas load failed: %s\n",objectArt.texture);
+    m.started=false;m.blend=course>=32?1.f:0.f;m.overviewWanted=course>=32;m.standings=0;m.timerSlide=-1.f;m.rowsSet=false;
     return true;
 }
 
 void RaceBottomScreen::unload(Renderer& renderer){
     auto& m=*impl_;
-    if(!m.target&&!m.map.ready&&!m.overview.ready&&!m.atlas.ready&&!m.quads)return;
+    endRace();
+    if(!m.target&&!m.map.ready&&!m.overview.ready&&!m.atlas.ready&&!m.objects.ready&&!m.quads)return;
     // Nothing recorded may still sample these textures or read the quads.
     renderer.waitForGpu();
-    m.map.reset();m.overview.reset();m.atlas.reset();
+    m.map.reset();m.overview.reset();m.atlas.reset();m.objects.reset();
     m.quads.reset();
     renderer.releaseBottom();
     m.target=false;m.course=~0u;
 }
 
-void RaceBottomScreen::toggleView(){impl_->overviewWanted=!impl_->overviewWanted;}
+void RaceBottomScreen::toggleView(){
+    if(impl_->course>=32)return; // Battle is always the whole arena, including touch input.
+    impl_->overviewWanted=!impl_->overviewWanted;
+}
 
 void RaceBottomScreen::describe(char* text,unsigned size) const {
     const auto& m=*impl_;
-    std::snprintf(text,size,"bottom screen course=%d target=%d map=%lu overview=%lu atlas=%lu vram_free=%lu",
+    std::snprintf(text,size,"bottom screen course=%d target=%d map=%lu overview=%lu atlas=%lu objects=%lu vram_free=%lu",
                   m.course==~0u?-1:int(m.course),int(m.target),(unsigned long)m.map.bytes(),(unsigned long)m.overview.bytes(),
-                  (unsigned long)m.atlas.bytes(),(unsigned long)vramSpaceFree());
+                  (unsigned long)m.atlas.bytes(),(unsigned long)m.objects.bytes(),(unsigned long)vramSpaceFree());
 }
 
-void RaceBottomScreen::draw(Renderer& renderer,const BottomView& view){
-    auto& m=*impl_;
-    if(!m.target||!m.quads)return;
-    const auto& course=RaceMapCourses[m.course];
+bool RaceBottomScreen::compose(Renderer& renderer,const BottomView& view){
+    auto& m=*impl_;m.miiMap=m.miiRow=false;m.outline=~0u;
+    if(!m.target||!m.quads)return false;
+    const auto& course=*raceMapCourse(m.course);
     // Animations advance by simulation ticks (presentation runs at 30 or 60 Hz).
     const unsigned elapsed=m.started?std::min<unsigned>(view.tick-m.lastTick,30u):0u;
     m.lastTick=view.tick;m.started=true;
@@ -189,11 +348,16 @@ void RaceBottomScreen::draw(Renderer& renderer,const BottomView& view){
         m.standings=std::clamp(m.standings+(view.standingsVisible?1.f:-1.f)/16.f,0.f,1.f);
         ++m.roulette;
     }
-    m.base=m.quads.get()+(renderer.recordingFrame()&1)*QuadCapacity;m.count=0;
+    if(view.timeTrial)m.standings=0.f; // Never retain sliding rows from another mode.
+    // The rows hide no strip of the screen: the map is centred on its full width.
+    const float mapWidth=ScreenW,mapCenterX=ScreenW*.5f;
+    // CtrlRaceBase's authored 20-tick entrance: -1 -> 0 in .05 steps.
+    m.timerSlide=view.timerVisible?std::min(0.f,m.timerSlide+float(elapsed)*.05f):-1.f;
+    m.half=renderer.recordingFrame()&1;m.base=m.quads.get()+m.half*QuadCapacity;m.count=0;
     const bool atlas=m.atlas.ready;
 
     // 1. Opaque fills: the whole screen, then the standings column (no clear).
-    m.add(RaceMapWhite,0,0,ScreenW,ScreenH,0x0b0f17ffu);
+    m.add(m.ui->white,0,0,ScreenW,ScreenH,0x0b0f17ffu);
     const unsigned fills=m.count;
 
     // 2. The map: the view's world rectangle over the course texture. Clamped
@@ -201,37 +365,89 @@ void RaceBottomScreen::draw(Renderer& renderer,const BottomView& view){
     const BottomRacer* local=nullptr;
     for(unsigned i=0;i<view.racers;++i)if(view.racer[i].local)local=&view.racer[i];
     const float frameW=course.x1-course.x0,frameH=course.z1-course.z0;
-    const float detailed=course.unitsPerPixel,whole=std::max(frameW/MapW,frameH/ScreenH);
-    const float b=smooth(m.blend);
+    const float detailed=course.unitsPerPixel,whole=std::max(frameW/mapWidth,frameH/ScreenH);
+    const float b=m.course>=32?1.f:smooth(m.blend);
     const float upp=std::exp(std::log(detailed)*(1-b)+std::log(std::max(whole,detailed))*b);
+    // Mario Kart 7 turns the close-up map with the kart so its heading points
+    // up; the whole-course view stays north-up, and the turn fades with the zoom.
+    const float s=view.mirror?-1.f:1.f;
+    float turn=0.f;
+    // License Settings > Map: Turns with Kart, or Fixed (north up). Battle arenas stay fixed.
+    const bool turning=view.mapTurns&&local&&m.course<32;
+    if(turning){
+        const float hx=s*view.headingX,hz=view.headingZ;
+        // Shortest way round, so the blend into the overview never spins a full turn.
+        if(hx*hx+hz*hz>1e-8f)turn=std::remainder(-1.5707963f-std::atan2(hz,hx),6.2831853f)*(1-b);
+    }
+    const float rc=std::cos(turn),rs=std::sin(turn);
     float cx=local?local->x:(course.x0+course.x1)*.5f,cz=local?local->z:(course.z0+course.z1)*.5f;
-    // Mario Kart 7 keeps its view inside the map: the player leaves the centre
-    // near the course's edge instead of the view running off it.
+    // North-up, Mario Kart 7 keeps its view inside the map: the player leaves
+    // the centre near the course's edge instead of the view running off it.
+    // Turning, the player stays centred (clamped sampling repeats the baked
+    // surround past the course's edges).
     auto clampAxis=[](float c,float half,float lo,float hi){return hi-lo<=2*half?(lo+hi)*.5f:std::clamp(c,lo+half,hi-half);};
-    cx=clampAxis(cx,MapW*.5f*upp,course.x0,course.x1);cz=clampAxis(cz,ScreenH*.5f*upp,course.z0,course.z1);
+    {
+        const float kx=clampAxis(cx,mapWidth*.5f*upp,course.x0,course.x1),kz=clampAxis(cz,ScreenH*.5f*upp,course.z0,course.z1);
+        // A fixed map keeps its view inside the course; a turning one stays on the kart.
+        if(turning){cx=kx+(cx-kx)*(1-b);cz=kz+(cz-kz)*(1-b);}else{cx=kx;cz=kz;}
+    }
     cx+=((course.x0+course.x1)*.5f-cx)*b;cz+=((course.z0+course.z1)*.5f-cz)*b;
-    auto screenX=[&](float x){return MapCX+(x-cx)/upp;};
-    auto screenY=[&](float z){return MapCY+(z-cz)/upp;};
+    // World (x,z) to screen: mirror x, turn about the player, scale.
+    auto screenAt=[&](float x,float z,float& outX,float& outY){
+        const float dx=s*(x-cx),dz=z-cz;
+        outX=mapCenterX+(rc*dx-rs*dz)/upp;outY=MapCY+(rs*dx+rc*dz)/upp;
+    };
     const Texture* mapTexture=b>.5f&&m.overview.ready?&m.overview:m.map.ready?&m.map:nullptr;
     const unsigned mapFirst=m.count;
     if(mapTexture&&m.count<QuadCapacity){
+        // Each corner samples the world point toScreen() puts there (the
+        // inverse turn and mirror). Fixed: the screen. Turned: a square about
+        // the view centre that still covers every screen corner. Computing
+        // corners this way also keeps a mirrored map under its markers (the
+        // old U swap assumed the map centred, 82 px off beside the standings).
         auto& q=m.base[m.count++];
-        const float wx0=cx-MapW*.5f*upp,wx1=cx+MapW*.5f*upp,wz0=cz-ScreenH*.5f*upp,wz1=cz+ScreenH*.5f*upp;
-        const float u0=(wx0-course.x0)/frameW,u1=(wx1-course.x0)/frameW,v0=(wz0-course.z0)/frameH,v1=(wz1-course.z0)/frameH;
-        q.x[0]=MapX;q.y[0]=0;q.x[1]=ScreenW;q.y[1]=0;q.x[2]=MapX;q.y[2]=ScreenH;q.x[3]=ScreenW;q.y[3]=ScreenH;
-        q.u[0]=u0;q.v[0]=v0;q.u[1]=u1;q.v[1]=v0;q.u[2]=u0;q.v[2]=v1;q.u[3]=u1;q.v[3]=v1;
-        for(auto& c:q.color)c=0xffffffffu;
+        // The screen's corners mapped back to the world (the inverse of
+        // screenAt), so in Mirror the map flips about mapCenterX like the
+        // markers do, and turns with them about the player. It starts at
+        // the screen's left edge.
+        for(unsigned k=0;k<4;++k){
+            q.x[k]=(k&1)?ScreenW:0.f;q.y[k]=(k&2)?ScreenH:0;
+            const float ox=(q.x[k]-mapCenterX)*upp,oy=(q.y[k]-MapCY)*upp;
+            const float wx=cx+s*(rc*ox+rs*oy),wz=cz+(-rs*ox+rc*oy);
+            q.u[k]=(wx-course.x0)/frameW;q.v[k]=(wz-course.z0)/frameH;
+            q.color[k]=0xffffffffu;
+        }
     }
     const unsigned mapCount=m.count-mapFirst;
 
+    // Live drivable-object silhouettes sit above the baked map, below markers.
+    const unsigned objectFirst=m.count;
+    const auto objectArt=mapObjectAtlas(m.course);
+    if(m.objects.ready)for(unsigned i=0;i<std::min(view.mapObjects,BottomView::MaxMapObjects);++i){
+        const auto& item=view.mapObject[i];if(item.art>=objectArt.count)continue;
+        const auto& art=objectArt.art[item.art];
+        float x[4],y[4];
+        for(unsigned k=0;k<4;++k)screenAt(item.x[k],item.z[k],x[k],y[k]);
+        if(*std::max_element(x,x+4)<0||*std::min_element(x,x+4)>ScreenW||
+           *std::max_element(y,y+4)<0||*std::min_element(y,y+4)>ScreenH)continue;
+        if(m.count>=QuadCapacity)break;
+        auto& q=m.base[m.count++];
+        for(unsigned k=0;k<4;++k){
+            q.x[k]=x[k];q.y[k]=y[k];q.color[k]=0xffffffffu;
+            q.u[k]=float(art.x+((k&1)?art.w:0))/objectArt.width;
+            q.v[k]=float(art.y+((k&2)?art.h:0))/objectArt.height;
+        }
+    }
+    unsigned objectCount=m.count-objectFirst;
+
     // 3. Everything else from the atlas, in drawing order.
-    const unsigned overlayFirst=m.count;
-    auto onMap=[&](float x,float y,float margin){return x>MapX-margin&&x<ScreenW+margin&&y>-margin&&y<ScreenH+margin;};
+    unsigned overlayFirst=m.count;
+    auto onMap=[&](float x,float y,float margin){return x>-margin&&x<ScreenW+margin&&y>-margin&&y<ScreenH+margin;};
     if(atlas){
         // Start line (KMP checkpoint 0): Mario Kart 7's checker marker across the road.
         {
-            const float ax=screenX(course.startLeft[0]),ay=screenY(course.startLeft[1]);
-            const float bx=screenX(course.startRight[0]),by=screenY(course.startRight[1]);
+            float ax,ay,bx,by;
+            screenAt(course.startLeft[0],course.startLeft[1],ax,ay);screenAt(course.startRight[0],course.startRight[1],bx,by);
             const float dx=bx-ax,dy=by-ay,length=std::sqrt(dx*dx+dy*dy);
             if(length>1.f&&(onMap(ax,ay,8)||onMap(bx,by,8))){
                 const float thick=std::clamp(length/8.f,3.f,6.f);
@@ -241,29 +457,29 @@ void RaceBottomScreen::draw(Renderer& renderer,const BottomView& view){
                     const float s0=length*float(t)/float(tiles),s1=length*float(t+1)/float(tiles);
                     const float x[4]={ax+ux*s0-nx,ax+ux*s1-nx,ax+ux*s0+nx,ax+ux*s1+nx};
                     const float y[4]={ay+uy*s0-ny,ay+uy*s1-ny,ay+uy*s0+ny,ay+uy*s1+ny};
-                    m.addCorners(RaceMapMk7[unsigned(Mk7Marker::StartLine)],x,y,0xffffffffu);
+                    m.addCorners(m.ui->mk7[unsigned(Mk7Marker::StartLine)],x,y,0xffffffffu);
                 }
             }
         }
         // Items on the course: Mario Kart 7's map markers (the Wii fake box).
         for(unsigned i=0;i<std::min<unsigned>(view.items,BottomView::MaxItems);++i){
             const auto& it=view.item[i];
-            const float x=screenX(it.x),y=screenY(it.z);
+            float x,y;screenAt(it.x,it.z,x,y);
             if(it.marker==unsigned(BottomMarker::BlastRed)||it.marker==unsigned(BottomMarker::BlastBlue)){
                 // A quarter ring texture, mirrored into the four quadrants.
                 const float r=std::clamp(it.radius/upp,8.f,36.f);
                 if(!onMap(x,y,r))continue;
-                const auto& art=RaceMapMk7[it.marker];
-                m.add(art,x-r,y-r,x,y,0xffffffffu,false,false);
-                m.add(art,x,y-r,x+r,y,0xffffffffu,true,false);
-                m.add(art,x-r,y,x,y+r,0xffffffffu,false,true);
-                m.add(art,x,y,x+r,y+r,0xffffffffu,true,true);
+                const auto& art=m.ui->mk7[it.marker];
+                m.add(art,x-r,y-r,x,y,0xffffffffu,false,true);
+                m.add(art,x,y-r,x+r,y,0xffffffffu,true,true);
+                m.add(art,x-r,y,x,y+r,0xffffffffu,false,false);
+                m.add(art,x,y,x+r,y+r,0xffffffffu,true,false);
                 continue;
             }
             if(!onMap(x,y,MarkerSize))continue;
-            const auto& art=it.marker==unsigned(BottomMarker::FakeBox)?RaceMapFakeBox:RaceMapMk7[it.marker];
+            const auto& art=it.marker==unsigned(BottomMarker::FakeBox)?m.ui->fakeBox:m.ui->mk7[it.marker];
             const float h=MarkerSize*.5f;
-            m.add(art,x-h,y-h,x+h,y+h);
+            m.add(art,x-h,y-h,x+h,y+h,0xffffffffu,false,it.marker!=unsigned(BottomMarker::FakeBox));
         }
         // Racers: the worst position first, the local racer last (retail z).
         std::array<const BottomRacer*,12> order{};unsigned n=0;
@@ -272,38 +488,55 @@ void RaceBottomScreen::draw(Renderer& renderer,const BottomView& view){
         if(local)order[n++]=local;
         for(unsigned i=0;i<n;++i){
             const auto& r=*order[i];
-            const float x=screenX(r.x),y=screenY(r.z);
-            const float scale=r.local?LocalScale:OtherScale,shadowScale=r.local?LocalShadowScale:OtherShadowScale;
-            const float face=FaceUnits*scale*Unit,shadow=32.f*2.f*shadowScale*Unit,offset=1.5f*shadowScale*Unit;
+            float x,y;screenAt(r.x,r.z,x,y);
+            const float scale=r.local?LocalScale:OtherScale;
+            const float face=FaceUnits*scale*Unit;
             if(!onMap(x,y,face))continue;
             if(r.local){
                 // The searchlight points along the kart, its apex on the face.
-                float hx=view.headingX,hy=view.headingZ;const float l=std::sqrt(hx*hx+hy*hy);
+                const float mx=s*view.headingX,mz=view.headingZ;
+                float hx=rc*mx-rs*mz,hy=rs*mx+rc*mz;const float l=std::sqrt(hx*hx+hy*hy);
                 if(l>1e-4f){
                     hx/=l;hy/=l;const float px=-hy,py=hx;
                     const float tx=x+hx*LightH,ty=y+hy*LightH,w=LightW*.5f;
                     const float cxs[4]={tx-px*w,tx+px*w,x-px*w,x+px*w},cys[4]={ty-py*w,ty+py*w,y-py*w,y+py*w};
-                    m.addCorners(RaceMapSearchlight,cxs,cys,LightColor);
+                    m.addCorners(m.ui->searchlight,cxs,cys,LightColor);
                 }
             }
-            const auto& art=RaceMapFaces[std::min<unsigned>(r.character,23)];
-            const uint32_t alpha=r.local?255:OtherAlpha;
-            const float hs=shadow*.5f,hf=face*.5f;
-            m.add(art,x-hs-offset,y-hs,x+hs-offset,y+hs,alpha);
-            m.add(art,x-hs+offset,y-hs,x+hs+offset,y+hs,alpha);
-            m.add(art,x-hf,y-hf,x+hf,y+hf,0xffffff00u|alpha);
+            const auto& art=m.ui->faces[std::min<unsigned>(r.character,23)];
+            const uint32_t alpha=255;
+            const float hf=face*.5f;
+            // common_w039_map_chara_icon_{red,blue}: recolor only the
+            // two shadow copies. White RGB + original alpha avoids tinting faces.
+            const uint32_t outline=(r.team==RaceTeam::Red?0xff000000u:r.team==RaceTeam::Blue?0x0000ff00u:0u)|alpha;
+            auto portrait=[&](const RaceMapRect& rect,float half,uint32_t color){
+                const float angle=view.mirror?-r.hitAngle:r.hitAngle; // spins turn the other way in Mirror
+                const float c=std::cos(angle),sn=std::sin(angle);float xs[4],ys[4];
+                for(unsigned j=0;j<4;++j){const float dx=(j&1)?half:-half,dy=(j&2)?half:-half;
+                    xs[j]=x+c*dx-sn*dy;ys[j]=y+sn*dx+c*dy;}
+                m.addCorners(rect,xs,ys,color);
+            };
+            const bool native=r.character>=24&&m.mii.ready;
+            if(r.local&&!native){
+                // The outline: white with the face's alpha, tinted. The 256x256
+                // atlas draws it from the face with colour0 white; in black (no
+                // team) the face's colour times black is the same black.
+                const uint32_t tint=(outline&0xffffff00u)|80u;
+                portrait(art,face*.53f,tint);if(tint&0xffffff00u)m.outline=m.count-1;
+            }
+            portrait(art,hf,0xffffff00u|alpha);
+            if(native){auto& q=m.miiQuads[m.half][0];q=m.base[--m.count];for(unsigned k=0;k<4;++k){q.u[k]=(k&1)?1.f:0.f;q.v[k]=(k&2)?1.f:0.f;}m.miiMap=true;}
         }
     }
-    const unsigned overlayCount=m.count-overlayFirst;
+    unsigned overlayCount=m.count-overlayFirst;
 
-    // 4. The standings column and its rows over the map's left edge, then the time.
+    // 4. The standings rows, then the time (one atlas batch).
     const unsigned topFirst=m.count;
-    m.add(RaceMapWhite,0,0,Column,ScreenH,0x101626ffu);
-    m.add(RaceMapWhite,Column-1,0,Column,ScreenH,0x5a6a8aff);
     if(atlas&&m.standings>0){
+        const auto& R=*m.ui;
         // Rows slide in from the left once the race starts and move between
         // places when positions change (Mario Kart 7).
-        const float slide=(1-smooth(m.standings))*-(Column+4);
+        const float slide=(1-smooth(m.standings))*-RowSlide;
         if(!m.rowsSet){for(unsigned i=0;i<view.racers;++i)m.row[i]=float(std::clamp<unsigned>(view.racer[i].rank,1,12)-1);m.rowsSet=true;}
         for(unsigned i=0;i<std::min(view.racers,12u);++i){
             const float target=float(std::clamp<unsigned>(view.racer[i].rank,1,12)-1);
@@ -312,13 +545,27 @@ void RaceBottomScreen::draw(Renderer& renderer,const BottomView& view){
         }
         auto drawRow=[&](unsigned i){
             const auto& r=view.racer[i];
-            const float x=RowX+slide,y=RowTop+m.row[i]*RowPitch;
-            m.add(r.local?RaceMapRowPlayer:RaceMapRowOther,x,y,x+RaceMapRowPlayer.w,y+RowH);
-            const auto& ord=RaceMapOrdinals[std::clamp<unsigned>(r.rank,1,12)-1];
-            const float oy=y+std::floor((RowH-ord.h)*.5f);
-            m.add(ord,x+OrdinalX,oy,x+OrdinalX+ord.w,oy+ord.h);
-            m.add(RaceMapFaces[std::min<unsigned>(r.character,23)],x+FaceX,y+1,x+FaceX+RowIcon,y+1+RowIcon);
-            if(r.item<RaceMapItems.size()&&RaceMapItems[r.item].w)m.add(RaceMapItems[r.item],x+ItemX,y+1,x+ItemX+RowIcon,y+1+RowIcon);
+            // Faces and items sit 1 px above the box's centre: its border is heavier below.
+            const float x=RowX+slide,y=rowY(m.row[i]),icon=R.icon,iy=y+std::floor((R.rowH-icon)*.5f)-1;
+            m.add(r.local?R.rowPlayer:R.rowOther,x,y,x+R.rowW,y+R.rowH);
+            if(!view.battle){
+                const auto& ord=R.ordinals[std::clamp<unsigned>(r.rank,1,12)-1];
+                const float oy=y+std::floor((R.rowH-ord.h)*.5f);
+                m.add(ord,x+R.ordinalX,oy,x+R.ordinalX+ord.w,oy+ord.h);
+            }else{
+                // Battle: the score where the ordinal goes, in the team's colour.
+                const unsigned v=std::min(unsigned(r.score),999u);char text[4];unsigned n=0;
+                if(v>=100)text[n++]=char('0'+v/100);
+                if(v>=10)text[n++]=char('0'+v/10%10);
+                text[n++]=char('0'+v%10);
+                const uint32_t color=r.team==RaceTeam::Red?0xff3030ffu:r.team==RaceTeam::Blue?0x4080ffffu:0xffffffffu;
+                float dx=x+R.ordinalX;
+                for(unsigned j=0;j<n;++j){const auto& d=R.scoreDigits[text[j]-'0'];const float dy=y+std::floor((R.rowH-d.h)*.5f);
+                    m.add(d,dx,dy,dx+d.w,dy+d.h,color);dx+=d.w;}
+            }
+            m.add(R.rowFaces[std::min<unsigned>(r.character,23)],x+R.faceX,iy,x+R.faceX+icon,iy+icon);
+            if(r.character>=24&&m.mii.ready){auto& q=m.miiQuads[m.half][1];q=m.base[--m.count];for(unsigned k=0;k<4;++k){q.u[k]=(k&1)?1.f:0.f;q.v[k]=(k&2)?1.f:0.f;}m.miiRow=true;}
+            if(r.item<R.items.size()&&R.items[r.item].w)m.add(R.items[r.item],x+R.itemX,iy,x+R.itemX+icon,iy+icon);
         };
         for(unsigned i=0;i<std::min(view.racers,12u);++i)if(!view.racer[i].local)drawRow(i);
         for(unsigned i=0;i<std::min(view.racers,12u);++i)if(view.racer[i].local)drawRow(i);
@@ -328,29 +575,122 @@ void RaceBottomScreen::draw(Renderer& renderer,const BottomView& view){
         unsigned ms=view.milliseconds,minutes=ms/60000,seconds=ms/1000%60,milli=ms%1000;
         if(minutes>99){minutes=99;seconds=59;milli=999;}
         const unsigned digit[7]={minutes/10,minutes%10,seconds/10,seconds%10,milli/100,milli/10%10,milli%10};
-        // RaceTimerPanes: race_null, time_01, coron01, time_02, time_03, coron00, time_04..06, set_p.
+        // RaceTimerPanes: race_null, time_01, coron01, time_02, time_03, coron00, time_04..06,
+        // then the TIME label (set_p) with Timer: Full. Right-aligned at TimerRight.
         const float right=RaceTimerPanes[8].x+RaceTimerPanes[8].w*.5f;
-        const float ox=TimerRight-right*TimerScale,oy=TimerTop+RaceTimerPanes[0].h*.5f*TimerScale;
-        const RaceMapRect* art[10]={&RaceMapDigits[digit[0]],&RaceMapDigits[digit[1]],&RaceMapColon,&RaceMapDigits[digit[2]],&RaceMapDigits[digit[3]],
-                                    &RaceMapDot,&RaceMapDigits[digit[4]],&RaceMapDigits[digit[5]],&RaceMapDigits[digit[6]],&RaceMapTimeLabel};
-        for(unsigned i=0;i<10&&m.count<QuadCapacity;++i){
+        const float sq=m.timerSlide*m.timerSlide;
+        const float lift=400.f*1.0005f*(sq>=.1f?sq-.1f:-sq)*TimerScale*Unit;
+        const float ox=TimerRight-right*TimerScale,oy=TimerTop+RaceTimerPanes[0].h*.5f*TimerScale-lift;
+        const RaceMapRect* art[10]={&m.ui->digits[digit[0]],&m.ui->digits[digit[1]],&m.ui->colon,&m.ui->digits[digit[2]],&m.ui->digits[digit[3]],
+                                    &m.ui->dot,&m.ui->digits[digit[4]],&m.ui->digits[digit[5]],&m.ui->digits[digit[6]],&m.ui->timeLabel};
+        for(unsigned i=0;i<(view.timerLabel?10u:9u)&&m.count<QuadCapacity;++i){
             const auto& p=RaceTimerPanes[i];
-            const float x=ox+p.x*TimerScale,y=oy-p.y*TimerScale,hw=p.w*.5f*TimerScale,hh=p.h*.5f*TimerScale;
-            if(!m.add(*art[i],x-hw,y-hh,x+hw,y+hh))break;
+            // Each piece at its cooked pixel size, on whole pixels, centred on its pane:
+            // no resampling (the TIME pane is 17.5 px tall at this scale, its art 18).
+            const float x=ox+p.x*TimerScale,y=oy-p.y*TimerScale;
+            const float x0=std::floor(x-art[i]->w*.5f+.5f),y0=std::floor(y-art[i]->h*.5f+.5f);
+            if(!m.add(*art[i],x0,y0,x0+art[i]->w,y0+art[i]->h))break;
             auto& q=m.base[m.count-1];
             for(unsigned k=0;k<4;++k)q.color[k]=TimerGold[k];
         }
     }
-    if(view.fade>0)m.add(RaceMapWhite,0,0,ScreenW,ScreenH,uint32_t(std::lround(view.fade*255.f)));
     const unsigned topCount=m.count-topFirst;
+    const unsigned fadeFirst=m.count;
+    if(view.fade>0)m.add(m.ui->white,0,0,ScreenW,ScreenH,uint32_t(std::lround(view.fade*255.f)));
     // NW4R default material: lerp(C0 = transparent black, C1 = white, texture) x vertex colour.
-    if(atlas&&fills)renderer.drawScreenMaterialQuadsInPlace(&m.atlas,m.base,fills,0x00000000u,0xffffffffu);
-    if(!atlas)renderer.drawScreenMaterialQuadsInPlace(nullptr,m.base,fills,0,0xffffffffu);
-    if(mapCount)renderer.drawScreenMaterialQuadsInPlace(mapTexture,m.base+mapFirst,mapCount,0x00000000u,0xffffffffu);
-    if(overlayCount)renderer.drawScreenMaterialQuadsInPlace(&m.atlas,m.base+overlayFirst,overlayCount,0x00000000u,0xffffffffu);
-    if(topCount){
-        if(atlas)renderer.drawScreenMaterialQuadsInPlace(&m.atlas,m.base+topFirst,topCount,0x00000000u,0xffffffffu);
-        else renderer.drawScreenMaterialQuadsInPlace(nullptr,m.base+topFirst,topCount,0,0xffffffffu);
+    // The full-screen map hides the fill and the clear, and needs no blend:
+    // race maps and overviews are ETC1 (no alpha), drawn in white. Battle
+    // maps are RGBA4 and keep all three.
+    const bool covered=skipCoveredFill&&mapCount&&m.course<32;
+    m.b={fills,mapFirst,mapCount,objectFirst,objectCount,overlayFirst,overlayCount,topFirst,topCount,fadeFirst,m.half,m.outline,mapTexture,covered,atlas};
+    return true;
+}
+
+void RaceBottomScreen::submit(Renderer& renderer){
+    auto& m=*impl_;const auto& b=m.b;
+    if(b.atlas&&b.fills&&!b.covered)renderer.drawScreenMaterialQuadsInPlace(&m.atlas,m.base,b.fills,0x00000000u,0xffffffffu);
+    if(!b.atlas&&!b.covered)renderer.drawScreenMaterialQuadsInPlace(nullptr,m.base,b.fills,0,0xffffffffu);
+    // That fill is opaque over the whole screen (battle arenas, whose maps
+    // keep it): the frame's clear is hidden too (A/B: no-bottom-fill-cover.txt).
+    if(!b.covered&&b.fills&&fillCover)renderer.bottomCovered();
+    if(b.mapCount)renderer.drawScreenMaterialQuadsInPlace(b.mapTexture,m.base+b.mapFirst,b.mapCount,0x00000000u,0xffffffffu,b.covered);
+    if(b.covered)renderer.bottomCovered();
+    if(b.objectCount)renderer.drawScreenMaterialQuadsInPlace(&m.objects,m.base+b.objectFirst,b.objectCount,0x00000000u,0xffffffffu);
+    if(b.outline>=b.overlayFirst&&b.outline<b.overlayFirst+b.overlayCount){
+        // lerp(white, white, face) = white RGB with the face's alpha, as its silhouette.
+        const unsigned before=b.outline-b.overlayFirst,after=b.overlayCount-before-1;
+        if(before)renderer.drawScreenMaterialQuadsInPlace(&m.atlas,m.base+b.overlayFirst,before,0x00000000u,0xffffffffu);
+        renderer.drawScreenMaterialQuadsInPlace(&m.atlas,m.base+b.outline,1,0xffffff00u,0xffffffffu);
+        if(after)renderer.drawScreenMaterialQuadsInPlace(&m.atlas,m.base+b.outline+1,after,0x00000000u,0xffffffffu);
+    }else if(b.overlayCount)renderer.drawScreenMaterialQuadsInPlace(&m.atlas,m.base+b.overlayFirst,b.overlayCount,0x00000000u,0xffffffffu);
+    if(m.miiMap)renderer.drawScreenMaterialQuadsInPlace(&m.mii,&m.miiQuads[b.mii][0],1,0,0xffffffffu);
+    if(b.topCount){
+        if(b.atlas)renderer.drawScreenMaterialQuadsInPlace(&m.atlas,m.base+b.topFirst,b.topCount,0x00000000u,0xffffffffu);
+        else renderer.drawScreenMaterialQuadsInPlace(nullptr,m.base+b.topFirst,b.topCount,0,0xffffffffu);
     }
+    if(m.miiRow)renderer.drawScreenMaterialQuadsInPlace(&m.mii,&m.miiQuads[b.mii][1],1,0,0xffffffffu);
+    if(m.count>b.fadeFirst)renderer.drawScreenMaterialQuadsInPlace(b.atlas?&m.atlas:nullptr,m.base+b.fadeFirst,m.count-b.fadeFirst,0x00000000u,0xffffffffu);
+}
+
+void RaceBottomScreen::draw(Renderer& renderer,const BottomView& view){
+    // Pause pages and the like: what follows on the lower LCD is not ours.
+    impl_->shownValid=false;
+    if(compose(renderer,view))submit(renderer);
+}
+
+// Everything the composed frame draws: its quads, batches and textures.
+uint64_t RaceBottomScreen::frameHash() const{
+    const auto& m=*impl_;const auto& b=m.b;
+    uint32_t a=2166136261u,c=0x9e3779b9u;
+    auto word=[&](uint32_t w){a=(a^w)*16777619u;c=(c^w)*0x27d4eb2du;c^=c>>15;};
+    auto bytes=[&](const void* p,size_t n){const auto* q=static_cast<const uint8_t*>(p);
+        for(size_t i=0;i+4<=n;i+=4){uint32_t w;std::memcpy(&w,q+i,4);word(w);}};
+    for(uint32_t w:std::initializer_list<uint32_t>{b.fills,b.mapFirst,b.mapCount,b.objectFirst,b.objectCount,b.overlayFirst,b.overlayCount,b.topFirst,b.topCount,
+                    b.fadeFirst,b.outline,m.count,unsigned(b.covered),unsigned(b.atlas),unsigned(m.miiMap),unsigned(m.miiRow),m.miiGeneration})word(w);
+    word(uint32_t(reinterpret_cast<uintptr_t>(b.mapTexture)));
+    static_assert(sizeof(Renderer::MaterialQuad)%4==0);
+    bytes(m.base,m.count*sizeof(Renderer::MaterialQuad));
+    if(m.miiMap)bytes(&m.miiQuads[b.mii][0],sizeof(Renderer::MaterialQuad));
+    if(m.miiRow)bytes(&m.miiQuads[b.mii][1],sizeof(Renderer::MaterialQuad));
+    return uint64_t(a)<<32|c;
+}
+
+void RaceBottomScreen::drawRace(Renderer& renderer,const BottomView& view){
+    auto& m=*impl_;
+    if(!compose(renderer,view))return;
+    const uint64_t hash=frameHash();
+    const uint32_t serial=renderer.frameSerial();
+    const unsigned apt=aptEvents.load(std::memory_order_relaxed),scopes=loadingScopes();
+    // A DIAG leave-out frame draws less than it composed, and a loading frame
+    // ends black: neither leaves this picture on the lower LCD.
+    const bool leaveOut=diag::passState.skip==diag::PassBottom||diag::passState.skip==diag::PassBottomQuads;
+    const bool shown=!leaveOut&&!renderer.loadingFrame;
+    // The previous frame showed exactly this picture and nothing has touched
+    // the lower LCD or its target since: draw nothing, and skip the clear.
+    if(m.keep&&shown&&m.shownValid&&serial==m.shownSerial+1&&apt==m.shownApt&&scopes==m.shownScopes&&hash==m.shownHash&&renderer.bottomCovered()){
+        m.shownSerial=serial;++m.keptFrames;return;
+    }
+    renderer.beginBottom();
+    if(m.depthOff)renderer.bottomNoDepth();
+    submit(renderer);
+    m.shownValid=shown;m.shownHash=hash;m.shownSerial=serial;m.shownApt=apt;m.shownScopes=scopes;++m.drawnFrames;
+}
+
+bool RaceBottomScreen::skipRace(Renderer& renderer){
+    auto& m=*impl_;
+    // A loading frame ends black; a gap or an APT event may have changed the LCD.
+    if(!m.shownValid||renderer.loadingFrame||renderer.frameSerial()!=m.shownSerial+1||
+       aptEvents.load(std::memory_order_relaxed)!=m.shownApt||loadingScopes()!=m.shownScopes)return false;
+    if(!renderer.bottomCovered())return false;
+    m.shownSerial=renderer.frameSerial();++m.skippedFrames;
+    return true;
+}
+void RaceBottomScreen::endRace(){
+    auto& m=*impl_;
+#ifndef MKW_RELEASE
+    if(m.keptFrames+m.drawnFrames)if(FILE* f=std::fopen("sdmc:/3ds/mkw-3ds/runtime.log","a")){
+        std::fprintf(f,"bottom keep: course=%d kept=%u drawn=%u skipped=%u keep=%d\n",m.course==~0u?-1:int(m.course),m.keptFrames,m.drawnFrames,m.skippedFrames,int(m.keep));std::fclose(f);}
+#endif
+    m.keptFrames=m.drawnFrames=m.skippedFrames=0;m.shownValid=false;
 }
 }

@@ -23,6 +23,9 @@ namespace cue { enum : std::uint32_t {
  // Presentation cues added on the main thread (not Kinoko's):
  JumpAction = 1u << 27,   // the local driver model starts its trick (fn_1_18BE08: SE_VCL_JUMP_ACTION)
  ZipperTrick = 1u << 28,  // a half-pipe trick starts (fn_1_64AAC 0x805AF9E8: voice 0xb, stadium cheers)
+ CoinGet = 1u << 31, // CoinUnit pickup: SE_CC_COIN_GET.
+ LavaSplash = 1u << 30, // Original lava impact (USA 806a7a5c), separate from driver voice.
+ WaterSplash = 1u << 29, // Effects::Player::CreatePochaEffect (806a7870)
 }; }
 struct RaceAudioKart {
  snd::Vec3f position;
@@ -41,15 +44,19 @@ struct RaceAudioKart {
  // racers whose contact cued Bumped. Accumulated until a frame is delivered.
  std::uint32_t cues = 0;
  std::uint16_t bumpedBy = 0;
+ std::uint8_t powerObjectContact = 0; // normal1/wall2 native object callback, even with zero damage.
+ bool coinArrival = false; // CoinUnit state6 frame45, retained until push succeeds.
+ bool rainbowFall = false; // a variant 5 fall boundary on a course with "entry" (GOBJ 0x12); retained until push.
  float bump = 0;                // cue::Bump: the bump's signed magnitude
  std::uint8_t fallVoice = 0;    // cue::Fall: the voice type (0x16-0x19)
  std::uint8_t soundZone = 0;    // cue::SoundTrigger: the course sound zone (0-7)
  std::uint16_t airtime = 0;     // KartState airtime: frames off the ground
  bool slipCharging = false, slipBoost = false;   // drafting, slipstream boost (retail status 64, 65)
+ bool canWheelie = false;       // KartMove vt+0x3c (fn_1_81118; bikes 0x80588FE0)
  std::uint32_t actionCount = 0; // KartAction starts so far, and the last one started
  std::int8_t action = -1;
  bool finished = false; std::uint8_t rank = 0;   // RaceManager: finished, finishing position
- std::uint8_t vehicle = 0, character = 0;
+ std::uint8_t vehicle = 0, character = 0, miiVoice = 0;
  bool local = false, present = false;
 };
 // An item object (RaceItems actor) as Audio::ItemActor sees it.
@@ -69,11 +76,16 @@ struct RaceAudioObject { snd::Vec3f position; float scale = 1; std::uint16_t id 
 struct RaceAudioObjectSound {
  enum Call : std::uint8_t { Start, Hold, StartNew, Voice, Animation };
  std::uint16_t slot = 0, sound = 0; std::uint8_t call = Start; float value = 0;
+ float animationPitch = 1;
 };
+// BalloonUnit has an ObjectActor of its own, outside the course registry.
+struct RaceAudioBalloonSound {std::uint8_t unit=0;std::uint16_t sound=0;};
 class RaceItems;
 struct RaceAudioFrame {
  std::uint32_t tick = 0;
  std::uint8_t course = 0;        // retail course id
+ bool mirror = false;
+ bool traceObjects = false; // QA only; drained on the main thread, never audio-thread file I/O
  snd::Vec3f eye, target;         // camera view; listener = eye + (target - eye) * 0.99
  std::uint8_t raceState = 0;     // RaceMgr state from RaceSound
  std::uint8_t alteration = 3;    // ItemAlterationMgr state (0 Mega, 1 Star, 2 shrunk, 3 none)
@@ -87,6 +99,8 @@ struct RaceAudioFrame {
  std::uint8_t items = 0, itemSounds = 0;
  std::array<RaceAudioItem, 96> item{};
  std::array<RaceAudioItemSound, 32> itemSound{};
+ // Last presented chase icon: original screen-space pan and playback rate.
+ bool chaseWarning=false;float chasePan=0,chaseRate=0;
  std::uint16_t roulette = 0;
  std::uint8_t orbit[12]{};
  std::uint16_t cloud[12]{};      // frames left on each racer's Thunder Cloud (0: none)
@@ -103,6 +117,10 @@ struct RaceAudioFrame {
  std::uint8_t objects = 0, objectSounds = 0;
  std::array<RaceAudioObject, 128> object{};
  std::array<RaceAudioObjectSound, 48> objectSound{};
+ std::uint8_t balloons=0;std::uint16_t balloonSounds=0;
+ std::array<snd::Vec3f,120> balloon{};
+ // Kept across a full audio ring just like course object calls.
+ std::array<RaceAudioBalloonSound,360> balloonSound{};
 };
 
 // Main thread (src/race_audio_frame.cpp): Kinoko's karts and the camera view.
@@ -139,6 +157,16 @@ public:
  // sounds of object actors (Lakitu).
  enum ItemQa { QaShot, QaLoop, QaDecide, QaGlobal, QaScreen, QaCloud, QaAmbience, QaObject, QaKinds };
  std::array<std::atomic<std::uint32_t>, QaKinds> itemStarted{};
+ struct ObjectTrace {
+  std::uint32_t tick=0, sound=0, userParam=0;
+  std::uint16_t object=0;
+  std::uint8_t course=0, index=0, mode=0;
+  bool initial=false, started=false, muted=false;
+  snd::Vec3f position{}, listener{};
+  float distance=0, volume=0, pan=0; // Engine ambient gain, before sequence/envelope/player gain
+ };
+ bool takeObjectTrace(ObjectTrace& out); // sole consumer: main thread
+ std::atomic<std::uint32_t> objectTraceDropped{0};
  struct Impl;
  RaceAudioLayer();
  ~RaceAudioLayer() override;
@@ -146,6 +174,10 @@ private:
  static constexpr int Ring = 4;
  std::array<RaceAudioFrame, Ring> ring_{};
  std::atomic<std::uint32_t> head_{0}, tail_{0};
+ static constexpr unsigned TraceRing=64;
+ std::array<ObjectTrace,TraceRing> objectTrace_{};
+ std::atomic<std::uint32_t> traceHead_{0}, traceTail_{0};
+ void recordObjectTrace(const ObjectTrace& trace); // sole producer: audio thread
  Impl* impl_;
 };
 }

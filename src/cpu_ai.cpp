@@ -1,12 +1,22 @@
+#include <mkw/gp_rank.hpp>
 #include <mkw/cpu_ai.hpp>
+#include <mkw/battle_cpu_speed.hpp>
+#include <mkw/battle_attack_table.hpp>
+#include <mkw/race_items.hpp>
+#include <mkw/coin_battle_runtime.hpp>
+#include <game/system/RaceConfig.hh>
 #include <mkw/race_grid.hpp>
 #include <game/kart/KartObjectManager.hh>
 #include <game/kart/KartMove.hh>
 #include <game/kart/KartState.hh>
 #include <game/kart/KartDynamics.hh>
 #include <game/system/RaceManager.hh>
+#include <game/system/CourseMap.hh>
+#include <game/system/map/MapdataJugemPoint.hh>
 #include <game/field/ObjectDirector.hh>
+#include <game/field/BoxColManager.hh>
 #include <game/field/obj/ObjectBase.hh>
+#include <egg/math/Quat.hh>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -23,6 +33,11 @@ constexpr float OffsetJitter=100.f;             // 808c7370
 constexpr float CurveThreshold=.3f;             // 808c7374, 808c7378
 constexpr float GoNextDistance=1000.f;          // 808c57b8
 constexpr float InsideFactor[3]={-.3f,0.f,.7f}; // 808c57bc, 805113d0, 808c57c0
+// fn_1_8148 (PAL 0x805184FC): the respawn point's ENPT link cone, 15 degrees (FIdx 0x8088FA7C),
+// and the initial nearest distance (0x8088FA80).
+constexpr float RespawnLinkCone=32.f/3.f,RespawnLinkFar=9999999.f;
+// AIPathHandler +0x28: the pass mode the handler is initialised with (fn_1_22B228).
+constexpr int InitialPassMode=2;
 constexpr int SlotSearch[20]={2,-2,3,-3,1,-1,4,-4,5,-5,6,-6,7,-7,8,-8,9,-9,10,-10}; // 8089df58
 // AIControlBase::setBasicDriveInfo_ and the kart controller.
 constexpr float DriveGain=.04f,DriftGain=.05f;  // 808c526c, 808c5270
@@ -66,21 +81,52 @@ bool readCpuActionParam(const void* data,size_t size,unsigned cpuMode,std::array
     return true;
 }
 
-uint32_t CpuAi::rand(uint32_t limit){rng_=rng_*1664525u+1013904223u;return limit?(rng_>>8)%limit:0;}
-float CpuAi::randF(float limit){rng_=rng_*1664525u+1013904223u;return float(rng_>>8)*(limit/16777216.f);}
+uint32_t CpuAi::rand(uint32_t limit){
+    if(setup_.battle){battleRng_=battleRng_*0x690379b2b2e3d431ULL+0x508ebdULL;return uint32_t((uint64_t(uint32_t(battleRng_>>32))*limit)>>32);}
+    rng_=rng_*1664525u+1013904223u;return limit?(rng_>>8)%limit:0;
+}
+float CpuAi::randF(float limit){
+    if(setup_.battle){battleRng_=battleRng_*0x690379b2b2e3d431ULL+0x508ebdULL;return limit*(float(uint32_t(battleRng_>>32))/4294967296.f);}
+    rng_=rng_*1664525u+1013904223u;return float(rng_>>8)*(limit/16777216.f);
+}
 const CpuActionParam& CpuAi::action(const Racer& r) const{
     return setup_.actions[std::clamp(r.rank.position,1,12)-1];
 }
 Vec3 CpuAi::pointPos(unsigned index) const{return route_->point(std::min(index,route_->size()-1)).position;}
 float CpuAi::widthOffset(unsigned index) const{return OffsetPerWidth*route_->point(std::min(index,route_->size()-1)).width;}
 
-unsigned CpuAi::chooseBranch(unsigned racer,unsigned from){
+unsigned CpuAi::chooseBranch(unsigned racer,unsigned from,bool allowMushroom){
     // AIPathPoint::chooseNext (fn_1_22D000): mushroom-only routes (successor
     // setting1 1) when holding a mushroom, otherwise a uniform ordinary route.
     const auto& p=route_->point(from);
-    std::array<int,6> kinds{};unsigned mushrooms=0,normal=0;
+    if(setup_.battle){
+        const unsigned mode=racers_[racer].battleSearchMode;
+        const auto& scenario=System::RaceConfig::Instance()->raceScenario();
+        const unsigned team=scenario.players[racer].team;
+        const BattleSearchField* field=nullptr;bool highest=true;
+        if(mode==3||mode==4){field=&battleBoxes_;highest=mode==3;}
+        else if(team<2&&mode==5)field=&battleTeams_[team];
+        else if(team<2&&(mode==6||mode==7)){field=&battleTeams_[team^1];highest=mode==6;}
+        else if(mode==8)field=&battleCoins_;
+        const auto& path=racers_[racer].path;
+        const bool excludePrevious=racers_[racer].battleNavigation.excludePrevious()&&path.cur!=from;
+        if((mode==9||mode==10)&&racers_[racer].battleTargetRacer>=0){
+            const Vec3 target=native(Kart::KartObjectManager::Instance()->object(unsigned(racers_[racer].battleTargetRacer))->pos());
+            return battleAttackBranch(*route_,from,path.cur,target,mode==9,excludePrevious);
+        }
+        if(field&&field->ready())return field->choose(from,path.cur,highest,excludePrevious);
+        // AIPathPointBattle's Random selector (80747454): uniform eligible
+        // links, excluding the point just visited. The target-field modes
+        // of BattleSearcher are separate from this selector.
+        unsigned count=0;
+        for(unsigned k=0;k<p.nextCount;++k)if(!excludePrevious||p.next[k]!=path.cur)++count;
+        const unsigned pick=rand(count);
+        for(unsigned k=0,n=0;k<p.nextCount;++k)if(!excludePrevious||p.next[k]!=path.cur){if(n++==pick)return k;}
+        return 0;
+    }
+    std::array<int,12> kinds{};unsigned mushrooms=0,normal=0;
     for(unsigned k=0;k<p.nextCount;++k){if(route_->point(p.next[k]).setting1==1){kinds[k]=1;++mushrooms;}else ++normal;}
-    const bool mushroom=mushrooms&&racers_[racer].mushroomRoute;
+    const bool mushroom=allowMushroom&&mushrooms&&racers_[racer].mushroomRoute;
     const uint32_t pick=rand(mushroom?mushrooms:normal);const int want=mushroom?1:0;
     for(unsigned k=0,n=0;k<p.nextCount;++k)if(kinds[k]==want){if(n==pick)return k;++n;}
     return 0;
@@ -125,10 +171,10 @@ void CpuAi::jitterOffset(unsigned racer,bool spacing){
 void CpuAi::setPoint(unsigned racer,float offset){
     // AIPathPoint::setPoint (fn_1_22C290).
     Path& p=racers_[racer].path;p.offset=offset;
+    p.cur=p.prev=p.log2=p.log3=p.start;
     const auto& start=route_->point(p.start);
     p.branch=start.nextCount>1?int(chooseBranch(racer,p.start)):0;
     p.next=uint16_t(start.next[std::min<unsigned>(unsigned(p.branch),start.nextCount-1)]);
-    p.cur=p.prev=p.log2=p.log3=p.start;
     jitterOffset(racer,false);
     p.curvature=0;
     recalcTarget(p,0);
@@ -173,6 +219,35 @@ void CpuAi::updatePath(unsigned racer,Vec3 kartPos){
     p.distance=length(p.target-kartPos);
     if(shouldGoNext(p,kartPos))goNext(racer,kartPos);
 }
+unsigned CpuAi::respawnLink(unsigned racer) const{
+    // The JGPT KartMove::calcRespawnStart placed the racer at (RaceManager player jugemId),
+    // and its ENPT link; an invalid point when there is none.
+    const int jugem=System::RaceManager::Instance()->player(racer).jugemId();
+    return jugem>=0&&unsigned(jugem)<respawnLinks_.size()?respawnLinks_[unsigned(jugem)]:route_->size();
+}
+void CpuAi::onOutOfBounds(unsigned racer,unsigned point){
+    // fn_1_22B79C (PAL 0x8073BB50): a valid ENPT link restarts the path there through goNext
+    // (fn_1_22BD5C 0x8073C110) in its out-of-bounds form: the default switch distance, offset
+    // (AIPathPoint +0x28) 0, the initial pass mode (+0x24 = +0x2c = +0x28) and no reached-point
+    // parameters (+0xc cleared).
+    if(point>=route_->size())return;
+    Path& p=racers_[racer].path;
+    p.goNext=p.goNextDefault;p.offset=0;p.passMode=p.passModeReset=InitialPassMode;p.currParam.clear();
+    // fn_1_22C988's out-of-bounds branch: the point and its log restart at the link, the branch
+    // is drawn from a zeroed chooser (no mushroom route), the offset is re-rolled with the slot
+    // spacing, and prev == cur gives curvature 0; the target uses inside factor 0.0 (0x808A27B4).
+    const auto& from=route_->point(point);
+    const unsigned choice=from.nextCount>1?chooseBranch(racer,point,false):0;
+    p.cur=p.prev=p.log2=p.log3=uint16_t(point);
+    p.next=uint16_t(from.next[std::min(choice,from.nextCount-1)]);p.branch=int(choice);
+    jitterOffset(racer,true);
+    p.curvature=0;
+    recalcTarget(p,0.f);
+    p.nextParam={int(from.setting1),int(from.driftSetting),from.flags,p.curvature};
+    // The switch distance is measured from the link point itself; the frame's update follows.
+    p.distance=length(p.target-from.position);
+    p.switching=true;
+}
 bool CpuAi::driftHere(const Path& p) const{
     // fn_1_22B530.
     if(p.nextParam.endDrift()||p.nextParam.forbidDrift())return false;
@@ -186,11 +261,35 @@ bool CpuAi::endDriftHere(const Path& p) const{
 }
 
 void CpuAi::reset(const Setup& setup){
-    setup_=setup;route_=setup.route&&setup.route->size()>=2?setup.route:nullptr;
-    racers_={};groups_={};rng_=setup.seed?setup.seed:1;raceStarted_=false;
+    clearBattleSearch();
+    setup_=setup;setup_.count=std::min(setup.count,Capacity);route_=setup.route&&setup.route->size()>=2?setup.route:nullptr;
+    gpRankBonus_={};
+    racers_={};groups_={};rng_=setup.seed?setup.seed:1;battleRng_=rng_;raceStarted_=false;
     rmState=0;rmFrame=0;rmDuration=0;rmPhase=0;rmInterval=-1;advantageEnabled=false;advantageState=0;advantageValue=0;
     topType=2;cpuCount=humanCount=0;
+    respawnLinks_.clear();
     if(!route_)return;
+    // CourseMap_init (PAL 0x80512AF4) runs fn_1_8148 (0x805184FC) on every JGPT: +0x28 is the
+    // ENPT nearest ahead along the point's rotation (rot * ez) inside a 15 degree cone around it
+    // (lateral in rot * ex / rot * ey), ENPT 0 when none is.
+    if(auto* map=System::CourseMap::Instance();map&&!setup.battle){
+        const float tan=EGG::Mathf::SinFIdx(RespawnLinkCone)/EGG::Mathf::CosFIdx(RespawnLinkCone);
+        for(u16 k=0;k<map->getJugemPointCount();++k){
+            const auto* jugem=map->getJugemPoint(k);
+            EGG::Quatf rpy;rpy.setRPY(DEG2RAD*jugem->rot().x,DEG2RAD*jugem->rot().y,DEG2RAD*jugem->rot().z);
+            const EGG::Vector3f ez=rpy.rotateVector(EGG::Vector3f::ez),ex=rpy.rotateVector(EGG::Vector3f::ex),ey=rpy.rotateVector(EGG::Vector3f::ey);
+            unsigned link=0xff;float nearest=RespawnLinkFar;
+            for(unsigned n=0;n<route_->size()&&n<0xff;++n){
+                const Vec3 a=route_->point(n).position;
+                const float dx=a.x-jugem->pos().x,dy=a.y-jugem->pos().y,dz=a.z-jugem->pos().z;
+                const float ahead=ez.z*dz+ez.x*dx+ez.y*dy; // retail operand order
+                if(ahead<0.f)continue;
+                const float cone=ahead*tan,side=ex.z*dz+ex.x*dx+ex.y*dy,up=ey.z*dz+ey.x*dx+ey.y*dy;
+                if(side*side+up*up<cone*cone&&(link==0xff||ahead<nearest)){nearest=ahead;link=n;}
+            }
+            respawnLinks_.push_back(uint8_t(link==0xff?0:link));
+        }
+    }
     auto* objects=Kart::KartObjectManager::Instance();
     const unsigned engine=std::min(setup.engineClass,2u),mode=std::min(setup.cpuMode,2u);
     // Start order: grid slots along the start direction (front-most first).
@@ -203,6 +302,7 @@ void CpuAi::reset(const Setup& setup){
     for(unsigned i=0;i<count;++i){
         auto& r=racers_[i];r.active=true;r.human=(setup.humanMask>>i)&1;
         auto* kart=objects->object(i);
+        kart->move()->setCpuRecovery(false);
         r.canMiniturbo=true;
         r.speed.openingBonus=OpeningBonus[engine*3+mode];r.speed.catchup=10.f;
         r.rank.position=int(startRank[i]);
@@ -210,12 +310,13 @@ void CpuAi::reset(const Setup& setup){
         Path& p=r.path;
         p.start=uint16_t(route_->nearest(native(kart->pos()),native(kart->bodyFront()),i));
         if(p.start>=route_->size())p.start=0;
-        p.goNext=p.goNextDefault=GoNextDistance;p.inside=InsideFactor[mode];p.passMode=p.passModeReset=2;
+        p.goNext=p.goNextDefault=GoNextDistance;p.inside=setup.demo?0.f:InsideFactor[mode];p.passMode=p.passModeReset=2;
         int lane=int((startRank[i]+2)%3)-1; // ((position-1)%3)-1
         if(setup.mirror)lane=-lane;
-        setPoint(i,float(lane)*.5f*widthOffset(p.start));
+        setPoint(i,setup.demo?0.f:float(lane)*.5f*widthOffset(p.start));
         p.nextParam={int(route_->point(p.cur).setting1),int(route_->point(p.cur).driftSetting),route_->point(p.cur).flags,p.curvature};
     }
+    if(setup.demo||setup.battle)return; // Battle/Demo have no race rank groups or catch-up.
     // AIRankManager::init (fn_1_2311B4 / fn_1_23165C): groups filled by grid order.
     for(unsigned r=0;r<count;++r){const unsigned i=order[r];if(!racers_[i].human)sortedCpus[cpuCount++]=int(i);else sortedHumans[humanCount++]=int(i);}
     const auto& sizes=GroupSizes[std::min(cpuCount,12)];int filled=0;
@@ -230,6 +331,109 @@ void CpuAi::reset(const Setup& setup){
     }
     for(unsigned g=1;g<3;++g)for(int k=0;k<groups_[g].count;++k)racers_[groups_[g].members[k]].rank.target=groups_[g].start+k;
     advantageEnabled=int(rand(100))<AdvantageChance[mode];
+}
+
+void CpuAi::clearBattleSearch(){
+    for(auto& field:battleTeams_)field.clear();battleBoxes_.clear();battleCoins_.clear();battleGraph_.clear();
+    for(auto& members:battleMembers_)members=std::vector<unsigned>{};battleCoinSource_=nullptr;battleItemSource_=nullptr;
+    for(auto& r:racers_){r.battleBoxTarget.reset();r.battleCoinTarget.reset();r.battleItemPolicy.reset();r.battleItem.reset();
+        r.battleDriveTargetReady=false;r.battleTargetRacer=r.battleCandidateRacer=-1;}
+    battleDirectorTimer_=battleDirectorPhase_=0;battleRolesReady_=false;
+}
+bool CpuAi::setBattleSources(const RaceItems& items,const CoinBattleRuntime* coins){
+    clearBattleSearch();if(!setup_.battle||!route_||!battleGraph_.build(*route_))return false;
+    const auto& scenario=System::RaceConfig::Instance()->raceScenario();const float radius=battleSearchRadius(unsigned(scenario.course));
+    if(radius<=0){clearBattleSearch();return false;}
+    for(unsigned i=0;i<setup_.count;++i)if(scenario.players[i].team<2)battleMembers_[scenario.players[i].team].push_back(i);
+    if(battleMembers_[0].size()>6||battleMembers_[1].size()>6){clearBattleSearch();return false;}
+    unsigned humans[2]={};for(unsigned team=0;team<2;++team)for(unsigned i:battleMembers_[team])humans[team]+=racers_[i].human;
+    for(unsigned team=0;team<2;++team)for(unsigned i:battleMembers_[team])racers_[i].battleHumanMajority=humans[team]>humans[team^1];
+    for(unsigned team=0;team<2;++team)if(!battleMembers_[team].empty())
+        battleTeams_[team].reset(battleGraph_,radius,unsigned(battleMembers_[team].size()),unsigned(battleMembers_[team].size()));
+    if(!items.boxes().empty()){
+        battleBoxes_.reset(battleGraph_,radius,unsigned(items.boxes().size()),10);
+        // Original8073ede8 registers authored item-box positions at init;
+        // active/respawning boxes remain potential route destinations.
+        for(unsigned i=0;i<items.boxes().size();++i)battleBoxes_.update(i,items.boxes()[i].position,1000);
+    }
+    battleItemSource_=&items;battleCoinSource_=coins;
+    if(coins&&coins->targetCount())battleCoins_.reset(battleGraph_,radius,coins->targetCount(),10);
+    return true;
+}
+void CpuAi::assignBattleRoles(bool alternate){
+    const float fraction=battleAttackerFraction(setup_.cpuMode,alternate);
+    for(const auto& members:battleMembers_){const unsigned count=unsigned(members.size());if(!count)continue;
+        const auto permutation=battlePermutation(count,rand(battlePermutationCount(count)));
+        const unsigned attackers=unsigned(float(count)*fraction);
+        for(unsigned i=0;i<count;++i)racers_[members[permutation[i]]].battleRole=i<attackers?1:2;
+    }
+}
+Vec3 CpuAi::battleCloseTarget(unsigned racer,Vec3 position,bool inAction,bool wall){
+    auto& r=racers_[racer];const auto& p=r.path;Vec3 target=recoveryTarget(r);
+    const auto state=r.battleNavigation.state();
+    if(state==BattleNavigation::State::ItemSearch){
+        const bool box=r.battleBoxTarget.step(battleGraph_,battleBoxes_,p.prev,p.cur,p.switching,position,inAction,wall,
+            battleItemSource_!=nullptr,false,[&](unsigned id){return id<battleItemSource_->boxes().size()&&battleItemSource_->boxes()[id].active;});
+        const bool coin=r.battleCoinTarget.step(battleGraph_,battleCoins_,p.prev,p.cur,p.switching,position,inAction,wall,
+            battleCoinSource_&&r.battleRole!=0,true,[&](unsigned id){Vec3 ignored;return battleCoinSource_->targetPosition(id,ignored);});
+        // Original compares remaining travel budgets, not current Euclidean
+        // distances. Equal budgets choose the coin (80724a18..a44).
+        if(box&&(!coin||r.battleBoxTarget.travelRemaining()<r.battleCoinTarget.travelRemaining()))target=r.battleBoxTarget.position();
+        else if(coin)target=r.battleCoinTarget.position();
+    }else if(state==BattleNavigation::State::CoinSearch||state==BattleNavigation::State::Attack||
+             state==BattleNavigation::State::Approach||state==BattleNavigation::State::Retreat){
+        if(r.battleCoinTarget.step(battleGraph_,battleCoins_,p.prev,p.cur,p.switching,position,inAction,wall,
+            battleCoinSource_&&r.battleRole!=0,true,[&](unsigned id){Vec3 ignored;return battleCoinSource_->targetPosition(id,ignored);}))target=r.battleCoinTarget.position();
+    }
+    return target;
+}
+void CpuAi::battleItemIntent(unsigned racer,Vec3 position){
+    auto& r=racers_[racer];
+    const auto& scenario=System::RaceConfig::Instance()->raceScenario();
+    const unsigned team=scenario.players[racer].team;r.battleCandidateRacer=-1;if(team>1)return;
+    auto* karts=Kart::KartObjectManager::Instance();
+    const Vec3 direction=native(karts->object(racer)->move()->vel1Dir());bool front=false,back=false;
+    int opponent=-1;
+    for(unsigned other:battleMembers_[team^1]){
+        const unsigned classification=battleOpponentClass(native(karts->object(other)->pos())-position,direction);
+        front|=classification==3;back|=classification==4;
+        if(classification==1&&opponent<0)opponent=int(other);
+    }
+    const unsigned kind=r.itemView.held?r.itemView.heldKind:r.itemView.item;
+    const auto intent=r.battleItemPolicy.step(setup_.cpuMode,kind,!r.recovering,front,back,[&](unsigned limit){return rand(limit);});
+    if(intent.use){r.item.useItem=true;r.item.dir=int(intent.direction);}
+    r.battleCandidateRacer=opponent;
+}
+void CpuAi::updateBattleSearch(unsigned tick){
+    if(battleGraph_.edges.empty())return;
+    auto* karts=Kart::KartObjectManager::Instance();
+    if(battleCoinSource_&&System::RaceManager::Instance()->stage()==System::RaceManager::Stage::Race){
+        if(!battleRolesReady_){assignBattleRoles(false);battleRolesReady_=true;}
+        else{
+            const bool pulse=++battleDirectorTimer_==1800;if(pulse)battleDirectorTimer_=0;
+            switch(battleDirectorPhase_){
+            case 0:if(pulse)battleDirectorPhase_=1;break;
+            case 1:if(setup_.cpuMode)assignBattleRoles(true);battleDirectorPhase_=2;break;
+            case 2:if(pulse)battleDirectorPhase_=3;break;
+            case 3:if(setup_.cpuMode)assignBattleRoles(false);battleDirectorPhase_=0;break;
+            }
+        }
+    }
+    // Original8073ed1c updates one member of each team per simulation tick.
+    for(unsigned team=0;team<2;++team){const auto& members=battleMembers_[team];if(members.empty())continue;
+        const unsigned slot=tick%unsigned(members.size()),racer=members[slot];
+        const int importance=racers_[racer].human?1000:setup_.cpuMode==2?3000:setup_.cpuMode==1?2000:1000;
+        battleTeams_[team].update(slot,native(karts->object(racer)->pos()),importance);
+    }
+    // Coin identity is its pool index, never a compacted visible-position
+    // index: collection must remove the exact source cached by the graph.
+    if(battleCoinSource_&&battleCoins_.size()){
+        const unsigned slot=tick%battleCoins_.size();Vec3 position;
+        if(battleCoinSource_->targetPosition(slot,position)){
+            if(!battleCoins_.update(slot,position,1000))battleCoinSource_->failedRegistration(slot);
+        }
+        else battleCoins_.remove(slot);
+    }
 }
 
 void CpuAi::bump(unsigned racer,Vec3 direction){
@@ -267,7 +471,9 @@ void CpuAi::assignGroupTargets(){
         for(int k=0;k<cpuCount;++k){auto& rank=racers_[sortedCpus[k]].rank;if(rank.group==int(g))rank.target=next++;}}
 }
 void CpuAi::chase(float t){
-    // fn_1_23311C: the leading CPUs match the best human's speed plus a bonus.
+    // USA80733604: use the best human's vehicle stat speed (+0x14),
+    // via 8058a88c. Actual driving speed (+0x20) would make CPUs brake
+    // whenever the player brakes, stops or takes damage.
     if(!humanCount||!cpuCount)return;
     const auto& human=racers_[sortedHumans[0]];auto& lead=racers_[sortedCpus[0]];
     if(human.rank.position>ChaseMaxRank)return;
@@ -278,7 +484,7 @@ void CpuAi::chase(float t){
     if(human.rank.position==1){const float k=std::clamp((gap-ChaseGapMin)/(ChaseGapMax-ChaseGapMin),0.f,1.f);
         bonus=ChaseLow[engine]+k*(ChaseHigh[engine]-ChaseLow[engine]);second=.5f*bonus;third=.2f*bonus;}
     else bonus=ChaseRankBonus[std::clamp(human.rank.position,0,4)];
-    const float humanSpeed=Kart::KartObjectManager::Instance()->object(unsigned(sortedHumans[0]))->move()->speed();
+    const float humanSpeed=Kart::KartObjectManager::Instance()->object(unsigned(sortedHumans[0]))->move()->statBaseSpeed();
     lead.speed.frameBonus+=((humanSpeed+bonus)-lead.speed.result)*t;
     if(cpuCount>1&&second>0){auto& c=racers_[sortedCpus[1]];c.speed.frameBonus+=((humanSpeed+second)-c.speed.result)*t;}
     if(cpuCount>2&&third>0){auto& c=racers_[sortedCpus[2]];c.speed.frameBonus+=((humanSpeed+third)-c.speed.result)*t;}
@@ -346,7 +552,13 @@ void CpuAi::updateRanks(const std::array<unsigned,Capacity>& ranks,const std::ar
         }
         break;}
     case 3: // Speed advantage (fn_1_232E08)
-        if(rmPhase==0){if(rmDuration<rmFrame){if(advantageState==1)advantageState=2;rmPhase=1;}}
+        if(rmPhase==0){
+            if(rmDuration<rmFrame){if(advantageState==1)advantageState=2;rmPhase=1;}
+            // Retail still awards on this tick if it just switched to decay.
+            if(gpAiBonusTick(engine,unsigned(rmFrame)))for(int k=0;k<humanCount;++k){
+                auto& bonus=gpRankBonus_[unsigned(sortedHumans[k])];bonus=(bonus+1)&0xffffu;
+            }
+        }
         else{for(int k=0;k<cpuCount;++k){auto& s=racers_[sortedCpus[k]].speed;s.advantage=std::max(0.f,s.advantage-AdvantageDecay);}
             if(rmDuration+1200<rmFrame){rmState=2;for(int g=0;g<3;++g)for(int k=0;k<groups_[g].count;++k)racers_[groups_[g].members[k]].rank.offset=0;
                 redistribute();assignGroupTargets();rmDuration=rmFrame+(NormalMin+int(rand(uint32_t(std::max(0,NormalMax[mode]-NormalMin)))))*60;}}
@@ -358,6 +570,14 @@ void CpuAi::updateRanks(const std::array<unsigned,Capacity>& ranks,const std::ar
     ++rmFrame;
 }
 void CpuAi::updateSpeed(unsigned racer,unsigned lap){
+    if(setup_.battle){
+        auto& r=racers_[racer];
+        auto* kart=Kart::KartObjectManager::Instance()->object(racer);
+        r.speed.result=battleCpuSpeed(kart->move()->statBaseSpeed(),r.path.nextParam.setting1,r.itemView.inked,
+                                     (r.battleDriveTargetReady?r.battleDriveTarget:recoveryTarget(r))-native(kart->pos()),native(kart->bodyUp()),native(kart->bodyFront()));
+        kart->move()->setCpuBaseSpeed(r.speed.result);
+        return;
+    }
     // AISpeedRace::update (fn_1_233A40).
     auto& r=racers_[racer];auto& s=r.speed;const auto& param=setup_.speed;
     s.slowdown=std::min(1.f,s.slowdown+SlowdownStep);
@@ -376,62 +596,96 @@ void CpuAi::updateSpeed(unsigned racer,unsigned lap){
     s.frameBonus=0;
 }
 
-void CpuAi::drive(unsigned racer){
+void CpuAi::drive(unsigned racer,bool demo){
     auto& r=racers_[racer];Path& p=r.path;Drive& d=r.drive;
     auto* kart=Kart::KartObjectManager::Instance()->object(racer);
     const auto& status=kart->status();
     const Vec3 pos=native(kart->pos());
+    if(setup_.battle){
+        if(!r.human)battleItemIntent(racer,pos);
+        const bool hasItem=r.battleItem.active();
+        const auto previous=r.battleNavigation.state();
+        const bool releasing=r.battleItem.releasing();
+        r.battleNavigation.step(r.battleRole,hasItem,p.switching,setup_.cpuMode,r.battleHumanMajority,
+            [&](unsigned limit){return rand(limit);},releasing);
+        if(previous!=r.battleNavigation.state()){
+            const auto state=r.battleNavigation.state();
+            if(state==BattleNavigation::State::ItemSearch)r.battleBoxTarget.reset();
+            if(state==BattleNavigation::State::ItemSearch||state==BattleNavigation::State::CoinSearch||
+               state==BattleNavigation::State::Attack)r.battleCoinTarget.reset();
+            if(state==BattleNavigation::State::Attack)r.battleTargetRacer=-1;
+        }
+        if(r.battleNavigation.state()==BattleNavigation::State::Attack&&r.battleCandidateRacer>=0&&(hasItem||releasing)){
+            r.battleTargetRacer=r.battleCandidateRacer;
+            const auto& own=r.itemView;const auto& other=racers_[unsigned(r.battleTargetRacer)].itemView;
+            const auto choice=battleAttackChoice(own.held?own.heldKind:own.item,other.held?other.heldKind:other.item);
+            r.battleNavigation.requestAttack(choice==2?2:1);
+        }
+        r.battleSearchMode=r.battleNavigation.mode();
+    }
     // AITrickHandler(Bike)::calc (AIEngine runs it first, on last tick's path
     // state): a trick roll on take-off, then the bike wheelie points.
-    uint8_t trick=0;
+    uint8_t trick=setup_.battle?r.battleTrick:0;
     const bool bike=kart->isBike();
-    if(status.onBit(Kart::eStatus::AirStart)&&status.offBit(Kart::eStatus::JumpPad,Kart::eStatus::InAction)&&
-       int(rand(100))<int(action(r).trick))
-        trick=uint8_t(1+rand(bike?4u:2u));
-    if(bike&&p.switching){
+    if(!demo&&!setup_.battle&&status.onBit(Kart::eStatus::AirStart)&&status.offBit(Kart::eStatus::JumpPad,Kart::eStatus::InAction)&&
+       int(rand(100))<int(action(r).trick))trick=uint8_t(1+rand(bike?4u:2u));
+    if(!demo&&!setup_.battle&&bike&&p.switching){
         if(p.currParam.setting1==3&&int(rand(100))<int(action(r).wheelie)&&rmState!=3)r.wheelie=true;
         if(p.currParam.setting1==4){r.wheelie=false;trick=2;}
         if(r.wheelie)trick=1;
     }
     // AIControlBase::setBasicDriveInfo_ (80723178), using last tick's path state
     // (the stuck handler's recovery target while it slides back along the route).
-    const Vec3 target=recoveryTarget(r);
+    const Vec3 target=setup_.battle?battleCloseTarget(racer,pos,status.onBit(Kart::eStatus::InAction),
+        status.onBit(Kart::eStatus::Wall3Collision,Kart::eStatus::WallCollision)):recoveryTarget(r);
+    if(setup_.battle){r.battleDriveTarget=target;r.battleDriveTargetReady=true;}
     bool startDrift=false,endDrift=false,releaseMiniturbo=false;float driftDir=0;
-    if(d.state!=1&&driftHere(p)){
+    if(!setup_.battle&&d.state!=1&&driftHere(p)){
         // fn_1_6E6E0: speed above 0.55 of the stat base speed (KartMove +0x14).
         const bool fastEnough=kart->move()->speed()>kart->move()->statBaseSpeed()*.55f;
         if(fastEnough&&p.distance<DriftStartDistance){
             // AIProbabilityRace::getDrift(true): one roll per opportunity.
-            if(!r.driftRolled){r.driftRolled=true;if(int(rand(100))<int(action(r).drift)){startDrift=true;driftDir=p.nextParam.curvature>0?-1.f:1.f;}}
+            if(demo||!r.driftRolled){r.driftRolled=true;if(demo||int(rand(100))<int(action(r).drift)){startDrift=true;driftDir=p.nextParam.curvature>0?-1.f:1.f;}}
         }
     }else r.driftRolled=false;
     const bool switched=p.switching;
-    if(switched){
+    if(switched&&!setup_.battle){
         d.feedForward=FeedForward*p.currParam.curvature;
         if(endDriftHere(p)){endDrift=true;
-            if(!p.currParam.forbidDrift()&&r.canMiniturbo&&int(rand(100))<int(action(r).miniturbo))releaseMiniturbo=true;}
+            if(!p.currParam.forbidDrift()&&r.canMiniturbo&&(demo||int(rand(100))<int(action(r).miniturbo)))releaseMiniturbo=true;}
     }
-    d.feedForward+=FeedForwardDecay*(0.f-d.feedForward);
+    if(setup_.battle)d.feedForward=battleSteering(target-pos,native(kart->bodyForward()),native(kart->bodyFront()));
+    else d.feedForward+=FeedForwardDecay*(0.f-d.feedForward);
     // AIControlRace::doUpdate (fn_1_2204D4): block line, then doUpdate_: route,
     // obstacle avoider, stuck handler and the kart controller (fn_1_220824).
-    if(!bike&&!r.human)blockUpdate(racer);
+    if(!demo&&!setup_.battle&&!bike&&!r.human)blockUpdate(racer);
     updatePath(racer,pos);
     avoid(racer);
-    if(!r.human)stuckUpdate(racer);
+    // AIControlBase::doUpdate_ calls its stuck sequencer for every driven
+    // actor, including the local player in PostRaceDriving (80728d00..10).
+    stuckUpdate(racer);
     const Avoid& av=r.avoid;
-    uint16_t buttons=0;float stick=0;bool drifting=true;
+    uint16_t buttons=0;float stick=0,animationStick=0;bool drifting=true;
     if(d.state==0){
         drifting=false;buttons|=1;
-        // fn_1_220A00: curvature feed-forward, or full lock while avoiding.
-        stick=std::clamp(d.feedForward,-1.f,1.f);
-        if(av.active)stick=av.steer<0?1.f:-1.f;
-        if(startDrift){d.driftDir=driftDir;d.ramp=0;d.failFrames=0;d.timer=0;d.state=1;}
+        // fn_1_220A00: the curvature feed-forward, or full lock away from the avoid steer, goes
+        // only to the models and the bike lean. The pad stick stays neutral: the body rotation
+        // below already steers, and steering with both turned CPUs into the walls on bends.
+        float feed=std::clamp(d.feedForward,-1.f,1.f);
+        if(av.active)feed=av.steer<0?1.f:-1.f;
+        animationStick=d.lean=feed;
+        // The drift timer (+0x14) is not reset here; ENPT switches reset it.
+        if(startDrift){d.driftDir=driftDir;d.ramp=0;d.failFrames=0;d.state=1;}
     }else{
         d.switched=switched;
         // fn_1_220AE8: hop and hold the turn direction.
         const bool hop=status.onBit(Kart::eStatus::Hop);
         stick=(!status.onBit(Kart::eStatus::TouchingGround)||hop)?-d.driftDir:d.driftDir*d.ramp;
         if(d.switched)d.timer=0;
+        // The driver animation sees the stick from 8 to 38 frames after an ENPT switch and
+        // from 48 on (0x808CA644/48/4C: 8, 30, 10). The pad stick keeps the drift direction:
+        // zeroing it hopped with a centred stick, so the drift never got a direction.
+        animationStick=d.timer<8.f||(d.timer>=38.f&&d.timer<48.f)?0.f:stick;
         d.ramp=std::min(1.f,d.ramp+RampStep);d.timer=std::min(9999.9f,d.timer+1.f);
         buttons|=1|8;
         if(!status.onBit(Kart::eStatus::DriftManual)&&!hop){
@@ -466,36 +720,76 @@ void CpuAi::drive(unsigned racer){
         const Vec3 toTarget=target-pos;
         Vec3 planar=toTarget-up*dot(toTarget,up);
         if(dot(planar,planar)>Epsilon){planar=normalized(planar);
-            Vec3 desired=dir+(planar-dir)*(drifting?DriftGain:DriveGain*r.block.gainScale*r.stuck.gainScale);
+            // AIControlBattle::setBasicDriveInfo_ writes .06 into both
+            // steering gains (80724460/68), instead of Race's .04/.05.
+            const float gain=setup_.battle?.06f*r.stuck.gainScale:
+                (drifting?DriftGain:DriveGain*r.block.gainScale*r.stuck.gainScale);
+            Vec3 desired=dir+(planar-dir)*gain;
             if(dot(desired,desired)>Epsilon){desired=normalized(desired);
                 EGG::Quatf q;q.makeVectorRotation(egg(dir),egg(desired));
                 EGG::Quatf next=q*rot;next.normalise();kart->dynamics()->setMainRot(next);}
         }
         }
     }
-    r.command={buttons,stick,trick};
+    r.command={buttons,stick,trick,animationStick,d.lean};
+}
+
+CpuAi::DemoEvents CpuAi::stepDemoRun(unsigned racer,uint32_t frame){
+    if(!setup_.demo||!route_||racer>=setup_.count||!racers_[racer].active)return {};
+    // AIControlDemo::stateRun: shared base driving first, then authored ENPT
+    // speed, followed by current-point flags. No rank speed or item AI here.
+    frame_=frame;obstaclesValid_=false;
+    drive(racer,true);
+    auto& r=racers_[racer];const Path& p=r.path;
+    auto* kart=Kart::KartObjectManager::Instance()->object(racer);
+    kart->move()->setSpeed(float(p.nextParam.setting1));
+    r.speed.result=float(p.nextParam.setting1);
+    return {bool(p.currParam.flags&0x40),
+            p.switching&&bool(p.currParam.flags&0x20),
+            p.switching&&bool(p.currParam.flags&0x10)};
 }
 
 void CpuAi::step(uint32_t driveMask,const std::array<unsigned,Capacity>& ranks,const std::array<unsigned,Capacity>& laps,
                  const std::array<bool,Capacity>& finished,unsigned finalLap){
-    if(!route_)return;
+    if(!route_||setup_.demo)return;
     auto* manager=System::RaceManager::Instance();
     ++frame_;obstaclesValid_=false;
-    updateRanks(ranks,laps,finished,finalLap);
+    if(setup_.battle)updateBattleSearch(manager->timer());
+    if(!setup_.battle)updateRanks(ranks,laps,finished,finalLap);
     const bool racing=manager->isStageReached(System::RaceManager::Stage::Race);
     for(unsigned i=0;i<setup_.count;++i){
         auto& r=racers_[i];if(!r.active)continue;
         auto* kart=Kart::KartObjectManager::Instance()->object(i);
         const auto& status=kart->status();
-        // Respawned racers resume from the route point under their drop position.
         const bool dropping=status.onBit(Kart::eStatus::BeforeRespawn,Kart::eStatus::InRespawn);
-        if(r.dropping&&!dropping){
+        // PlayerSub10_doRespawn (PAL 0x80584334) places the racer at its respawn point and calls
+        // Enemy::AI::onOutOfBounds (0x807263B0 -> AIControlRace fn_1_2203A4 0x80730758): the path
+        // restarts at that point's ENPT link. Here: the first tick that sees InRespawn.
+        // onOutOfBoundsInner (0x8072A2A8) re-inits the stuck handler (fn_1_234870) and the
+        // avoider (fn_1_216834); fn_1_2203A4 returns block line to Search (fn_1_21936C).
+        const bool linked=!respawnLinks_.empty(),respawning=status.onBit(Kart::eStatus::InRespawn);
+        if(linked&&respawning&&!r.respawning){
+            onOutOfBounds(i,respawnLink(i));
+            r.drive={};kart->move()->setCpuRecovery(false);
+            r.stuck={};r.avoid={};r.block.next=1;
+        }
+        r.respawning=respawning;
+        // Battle (no links) resumes from the route point under the drop position.
+        // The adapted human path can lag behind a line/shortcut it never
+        // followed. Reacquire once when handing the finished human to AI;
+        // otherwise only rescue would clear that stale target. Do not reset
+        // ordinary CPUs or reselect branches every post-race tick.
+        const bool goalHandover=r.human&&finished[i]&&((driveMask>>i)&1)&&!r.postRaceDriving;
+        if(goalHandover)r.postRaceDriving=true;
+        if((!linked&&r.dropping&&!dropping)||goalHandover){
             r.path.start=uint16_t(route_->nearest(native(kart->pos()),native(kart->bodyFront()),i));
             if(r.path.start>=route_->size())r.path.start=0;
             setPoint(i,0);r.drive={};
             // AIControlRace::onOutOfBounds (fn_1_2203A4) re-inits the stuck
             // handler and avoider and returns block line to Search.
+            kart->move()->setCpuRecovery(false);
             r.stuck={};r.avoid={};r.block.next=1;
+            if(setup_.battle){r.battleBoxTarget.reset();r.battleCoinTarget.reset();r.battleDriveTargetReady=false;}
         }
         r.dropping=dropping;
         if(!((driveMask>>i)&1)){
@@ -503,19 +797,31 @@ void CpuAi::step(uint32_t driveMask,const std::array<unsigned,Capacity>& ranks,c
             updatePath(i,native(kart->pos()));r.command={};continue;
         }
         if(!racing&&!r.human&&!r.startDecided&&manager->stage()==System::RaceManager::Stage::Countdown){
-            // AIControlBase::setStartDashTypeToKart (8072310c) with
-            // AIProbabilityRace::getStartBoost (fn_1_22EAD8).
+            // AIControlBase8072310c calls Probability vt10, then vt18.
+            // Battle ctor80723a50..70 uses808c55b4: vt10 is a no-op and
+            // vt18 returns the initialized+8=0. No Race percentage/boost draw.
             r.startDecided=true;
-            const auto& a=action(r);const int roll=int(rand(100));const unsigned mode=std::min(setup_.cpuMode,2u);
-            if(roll<int(a.startBoost))r.startBoost=int(rand(3))+int(mode)+1;
-            else if(roll<int(a.startBoost)+int(a.startFail))r.startBoost=-1;
-            else r.startBoost=0;
+            if(setup_.battle)r.startBoost=0;
+            else{
+                const auto& a=action(r);const int roll=int(rand(100));const unsigned mode=std::min(setup_.cpuMode,2u);
+                if(roll<int(a.startBoost))r.startBoost=int(rand(3))+int(mode)+1;
+                else if(roll<int(a.startBoost)+int(a.startFail))r.startBoost=-1;
+                else r.startBoost=0;
+            }
             kart->state()->setStartBoostIdx(r.startBoost);
         }
+        // Engine80728968..9c calculates Trick, then Speed, then Control.
+        // Decide Battle's command before speed/navigation/item-policy RNG.
+        if(setup_.battle)r.battleTrick=racing?battleTrickDirection(kart->isBike(),
+            status.onBit(Kart::eStatus::AirStart),status.onBit(Kart::eStatus::JumpPad),
+            status.onBit(Kart::eStatus::InAction),[&](unsigned n){return rand(n);}):0;
         // After its goal a CPU drives on AIEngine PostRaceDriving (USA
         // 0x80728C28): AISpeedRace vt_0x14 (0x80733F54) holds 0.8 x the
         // kart's base speed (0x808C600C) instead of the race speed manager.
-        if(racing&&!r.human){if(finished[i])kart->move()->setCpuBaseSpeed(PostRaceSpeed*kart->move()->statBaseSpeed());else updateSpeed(i,laps[i]);}
+        if(racing){
+            if(finished[i])kart->move()->setCpuBaseSpeed(PostRaceSpeed*kart->move()->statBaseSpeed());
+            else if(!r.human)updateSpeed(i,laps[i]);
+        }
         if(!racing||dropping){updatePath(i,native(kart->pos()));r.command={};r.itemCommand={};continue;}
         drive(i);
         if(!r.human){r.item.goal=r.item.goal||finished[i];stepItems(i);}
@@ -618,11 +924,11 @@ void CpuAi::stuckUpdate(unsigned i){
     if(!s.primed){s.primed=true;s.last=s.sample=pos;}
     s.gainScale=1;
     if(s.next>=0){
-        if(s.state==1){p.goNext=p.goNextDefault;s.rate=0;} // fn_1_2352A4
+        if(s.state==1){p.goNext=p.goNextDefault;s.rate=0;kart->move()->setCpuRecovery(false);} // fn_1_2352A4
         s.state=s.next;s.next=-1;
         switch(s.state){
         case 0:s.counter=0;s.timer=0;s.phase=0;break;                       // fn_1_234BC4
-        case 1:p.goNext=RecoverGoNext;s.rate=0;s.timer=0;s.phase=0;break;  // fn_1_234DB0
+        case 1:p.goNext=RecoverGoNext;s.rate=0;s.timer=0;s.phase=0;kart->move()->setCpuRecovery(true);break;  // fn_1_234DB0
         case 2:kart->collide()->activateOob(false,nullptr,true,false);s.next=0;break; // fn_1_23530C
         }
     }
@@ -722,22 +1028,20 @@ bool CpuAi::findObstacle(unsigned i){
     const auto& status=kart->status();
     const bool star=status.onBit(Kart::eStatus::Star),mega=status.onBit(Kart::eStatus::Mega);
     bool found=false;
-    if(auto* director=Field::ObjectDirector::Instance();director&&!star&&!mega&&!kart->move()->bulletActive()){
-        // Only the normal-kart column of GeoHitTableKart is loaded here.
-        const Field::ObjectBase* nearest=nullptr;float best=0;
-        if(!obstaclesValid_){
-            obstacles_.clear();
-            for(const auto* obj:director->objects())if(obj)obstacles_.push_back({obj,native(obj->pos()),400.f+obj->getCollisionRadius()});
-            obstaclesValid_=true;
-        }
-        for(const auto& o:obstacles_){
-            const Vec3 delta=o.position-a.end;const float dist=dot(delta,delta);
-            if(dist<o.reach*o.reach&&(!nearest||dist<best)){nearest=static_cast<const Field::ObjectBase*>(o.object);best=dist;}
-        }
-        if(nearest&&std::fabs(nearest->pos().y-a.end.y)<=600.f){
-            const auto& table=director->hitTableKart();const s16 slot=table.slot(nearest->id());
-            if(slot!=-1&&table.reaction(slot)!=Kart::Reaction::None){
-                found=true;a.chanceWeight=1.5f;a.steerWeight=1.5f;a.obstacle=native(nearest->pos());
+    if(auto* director=Field::ObjectDirector::Instance();director){
+        // USA8072cb04..f0 searches the live collision registry at probe.end,
+        // then checks the first returned object and the actual kart column.
+        // Scanning every decorative ObjectBase and choosing the nearest one
+        // let noncolliding props mask the traffic and ignored inactive units.
+        if(auto* boxes=Field::BoxColManager::Instance()){
+            Field::BoxColFlag flags;flags.setBit(Field::eBoxColFlag::Object);
+            boxes->search(400.f,egg(a.end),flags);
+            const auto* object=boxes->getNextObject();
+            if(object&&std::fabs(object->pos().y-a.end.y)<=600.f){
+                const auto& table=director->hitTableKart();const s16 slot=table.slot(object->id());
+                if(slot>=0&&table.reaction(slot,Field::ObjectHitTable::KartColumn(kart))!=Kart::Reaction::None){
+                    found=true;a.chanceWeight=1.5f;a.steerWeight=1.5f;a.obstacle=native(object->pos());
+                }
             }
         }
     }
@@ -828,6 +1132,10 @@ void CpuAi::stepItems(unsigned i){
     // AIItemRace::update (fn_1_2242C0): sequencer calc, then clear useItem.
     Racer& r=racers_[i];ItemAi& a=r.item;
     r.itemCommand={};
+    if(setup_.battle){
+        const auto out=r.battleItem.step(r.itemView,a.useItem,unsigned(a.dir),a.goal);
+        r.itemCommand={out.use,out.forwards,out.backwards};a.useItem=false;return;
+    }
     if(a.next!=ItemState::None){
         if(a.state==ItemState::Mushroom)r.mushroomRoute=false; // Kinoko exit (fn_1_224D1C)
         a.state=a.next;a.next=ItemState::None;enterItemState(i);

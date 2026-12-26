@@ -11,6 +11,45 @@ constexpr int TextureSize=32;
 uint8_t channel(uint32_t rgba,unsigned i){return uint8_t(rgba>>(24-8*i));}
 }
 
+bool normalEnvironment(uint32_t word,uint32_t mode,uint32_t constant){
+    if(word&retail::PrimaryEnvironment)return true;
+    if(((word&retail::ChannelMask)>>retail::ChannelShift)==2)return true;
+    switch(mode){
+    case 0:case 3:case 4:case 7:case 11:case 12:case 13:case 14:case 15:case 19:case 21:case 22:case 23:case 24:case 25:return false;
+    case 10:case 20:return !(constant&512);
+    default:return true;
+    }
+}
+std::array<float,4> viewLightFactor(const CourseLighting* course,uint32_t word,uint32_t material,Vec3 n,const float view[3][3]){
+    std::array<float,4> out{1,1,1,1};
+    if(!course||!(word&retail::Retail)||!(word&retail::ChannelMask))return out;
+    const auto& l=course->lights[(word&retail::LightSetMask)>>retail::LightSetShift];
+    const Vec3 toward=-retailLightViewDirection(l,view);
+    const unsigned fn=(word&retail::DiffuseMask)>>retail::DiffuseShift;
+    const float d=dot(normalized(n),toward);
+    const float diffuse=fn==0?1.f:fn==1?std::max(d,-2.f):std::max(d,0.f);
+    const bool on=(l.flags&0x41)==0x41,alpha=word&retail::AlphaLit;
+    for(unsigned c=0;c<4;++c){
+        if(c==3&&!alpha)continue;
+        const float ambient=float(unsigned(.5f+float(channel(course->ambient[0],c))*channel(material,c)/255.f))/255.f;
+        const float light=on&&(l.flags&(c==3?0x400:0x200))?channel(l.color,c)/255.f:0.f;
+        out[c]=std::clamp(ambient+light*diffuse,0.f,1.f);
+    }
+    return out;
+}
+
+bool diffuseLit(const CourseLighting* course,uint32_t word){
+    if(!course||!(word&retail::Retail)||!(word&retail::ChannelMask)||!(word&retail::DiffuseMask))return false;
+    const auto& l=course->lights[(word&retail::LightSetMask)>>retail::LightSetShift];
+    if((l.flags&0x41)!=0x41)return false;
+    return ((l.flags&0x200)&&(l.color>>8))||((word&retail::AlphaLit)&&(l.flags&0x400)&&(l.color&255));
+}
+
+std::array<float,4> staticLightFactor(const CourseLighting* course,uint32_t word,uint32_t material,Vec3 n){
+    const float identity[3][3]={{1,0,0},{0,1,0},{0,0,1}};
+    return viewLightFactor(course,word,material,n,identity);
+}
+
 uint8_t lightGradientTexel(unsigned index,unsigned texel){
     // CpuTexture gradient (0x80217A3C) from black to white over [start,end],
     // then fillGradient's half-width rotation (0x802184CC).
@@ -207,5 +246,57 @@ void RetailFogState::step(const CourseLighting& course,int targetState,bool time
     }
     value.color=color;
     if(done&&!timed){value.type=dest.type;value.enabled=dest.enabled;}
+}
+}
+
+namespace mkw {
+namespace {
+uint8_t lerpByte(uint8_t from,uint8_t to,float t){
+    // 0x805A3DD8: from + (int)(t*(to-from)), stored as a byte.
+    return uint8_t(int(from)+int(t*float(int(to)-int(from))));
+}
+RacerLightZone zones[12];
+const CourseLighting* zoneCourse=nullptr;
+bool zonesReady=false;
+}
+void RacerLightZone::reset(const CourseLighting& course){
+    current=target=0;progress=1.f;
+    const auto& l=course.lights[0];
+    direction={l.direction[0],l.direction[1],l.direction[2]};
+    for(unsigned c=0;c<4;++c){color[c]=channel(l.color,c);ambient[c]=channel(course.ambient[0],c);}
+}
+void RacerLightZone::step(const CourseLighting& course,unsigned index){
+    target=uint8_t(index&7);
+    if(target!=current){current=target;progress=0.f;}
+    if(progress>=1.f)return;
+    progress=std::min(progress+.1f,1.f);
+    const auto& l=course.lights[current];
+    const Vec3 to{l.direction[0],l.direction[1],l.direction[2]};
+    direction=direction+(to-direction)*progress;
+    for(unsigned c=0;c<4;++c){color[c]=lerpByte(color[c],channel(l.color,c),progress);ambient[c]=lerpByte(ambient[c],channel(course.ambient[current],c),progress);}
+}
+RetailLight RacerLightZone::light(const CourseLighting& course) const{
+    RetailLight out=course.lights[0];
+    out.flags=0x641;
+    const Vec3 d=normalized(direction,{0.f,-1.f,0.f});
+    out.direction[0]=d.x;out.direction[1]=d.y;out.direction[2]=d.z;
+    out.color=uint32_t(color[0])<<24|uint32_t(color[1])<<16|uint32_t(color[2])<<8|color[3];
+    return out;
+}
+uint32_t RacerLightZone::ambientColor() const{
+    return uint32_t(ambient[0])<<24|uint32_t(ambient[1])<<16|uint32_t(ambient[2])<<8|ambient[3];
+}
+namespace racerLightZones {
+void reset(){zonesReady=false;}
+void step(const CourseLighting* course,const uint8_t* indices,unsigned count){
+    if(course!=zoneCourse||!zonesReady){
+        zoneCourse=course;zonesReady=course!=nullptr;
+        if(course)for(auto& z:zones)z.reset(*course);
+    }
+    if(!course)return;
+    for(unsigned i=0;i<count&&i<12;++i)zones[i].step(*course,indices[i]);
+}
+const RacerLightZone* zone(unsigned player){return zonesReady&&zoneCourse&&player<12?&zones[player]:nullptr;}
+const CourseLighting* course(){return zonesReady?zoneCourse:nullptr;}
 }
 }

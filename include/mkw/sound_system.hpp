@@ -6,17 +6,22 @@
 // stays silent and every call is a no-op.
 #include <mkw/snd_engine.hpp>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 
 namespace mkw {
 namespace snd { class Engine; }
+// The console's System Settings > Sound output (config block 0x70001):
+// NDSP_OUTPUT_MONO, _STEREO or _SURROUND; Stereo when it cannot be read.
+// The first call reads it; later calls return the same value.
+int systemSoundOutput();
 
 // Main thread -> audio thread command. Slots name sounds the game keeps
 // (NW4R SoundHandle equivalents); slot 0 means "fire and forget".
 struct SoundCommand {
  enum Type : std::uint8_t {
   Start, Hold, Stop, Pause, Volume, Pitch, Pan, SeqVariable, GlobalVariable, TrackVolume, StreamTrackVolume,
-  PlayerVolume, StopPlayer, PausePlayer, MasterVolume, Ambient, StopAll, Layer, Prepare, StartPrepared
+  PlayerVolume, StopPlayer, PausePlayer, MasterVolume, Ambient, StopAll, Layer, Prepare, StartPrepared, MoveSlot, StartMusic
  };
  Type type = Start;
  std::uint8_t pad = 0;
@@ -37,6 +42,10 @@ public:
  // root (romfs:/ or sdmc:/3ds/mkw-3ds). Requires MenuMovieAudio::initialize.
  bool start();
  void stop();
+ // Preserve only the already-playing results music across a loading handoff.
+ void carryMusic(std::uint32_t soundId,std::uint16_t fromSlot);
+ void finishCarriedMusic(int fadeFrames=0);
+ bool carryingMusic() const {return carriedMusic_!=0xffffffffu&&available();}
  bool available() const { return running_.load(std::memory_order_acquire); }
 
  // Scene residency (SoundArchivePlayer::LoadGroup): replaces the previous
@@ -73,12 +82,18 @@ public:
  void post(const SoundCommand& command);
  // Convenience wrappers.
  void play(std::uint32_t id, std::uint16_t slot = 0) { SoundCommand c; c.type = SoundCommand::Start; c.id = id; c.slot = slot; post(c); }
+ // Replace the music player atomically on the audio thread, including
+ // instances no longer owned by a game-facing handle.
+ void playMusic(std::uint32_t id,std::uint16_t slot) { SoundCommand c; c.type=SoundCommand::StartMusic; c.id=id; c.slot=slot; post(c); }
  void hold(std::uint32_t id, std::uint16_t slot) { SoundCommand c; c.type = SoundCommand::Hold; c.id = id; c.slot = slot; post(c); }
  void stopSlot(std::uint16_t slot, int frames) { SoundCommand c; c.type = SoundCommand::Stop; c.slot = slot; c.frames = frames; post(c); }
  // Slots below 32: whether the slot's sound (started, prepared or held) is
  // still attached, counting commands the audio thread has not run yet.
  static constexpr int TrackedSlots = 32;
  bool slotAttached(std::uint16_t slot) const;
+ // A short pulse from actual warning-note commits, independent of HUD timing.
+ bool warningLedPulse() const;
+ std::uint32_t takeLedCues();
 
  // Audio-thread layer (race/menu sound logic ported from MKW's Audio::*),
  // fed per game frame; nullptr removes it. Ownership stays with the caller.
@@ -90,12 +105,22 @@ public:
 
  struct Stats { std::uint32_t voices = 0, sounds = 0, dropped = 0, underruns = 0, missing = 0, failed = 0; float audioMs = 0, audioPeakMs = 0; std::uint32_t frames = 0;
   std::uint32_t cacheBytes = 0, cacheUsed = 0, cacheLoads = 0, cacheEvictions = 0;
-  std::uint32_t lastMissingSound = 0xFFFFFFFFu, lastMissingFile = 0xFFFFFFFFu, lastMissingWave = 0xFFFFFFFFu; };
+  std::uint32_t lastMissingSound = 0xFFFFFFFFu, lastMissingFile = 0xFFFFFFFFu, lastMissingWave = 0xFFFFFFFFu;
+  std::uint32_t failNoInfo = 0, failNoSlot = 0, failSetup = 0, failWaves = 0, failStream = 0, lastFailedSound = 0xFFFFFFFFu; };
  Stats stats() const;
+ // Race wave RAM cache (New 3DS; sound_system.cpp WaveRamCache): BRSAR ranges
+ // read by scene loads stay on the heap, up to `limit` bytes, across engine
+ // restarts. 0 turns it off and frees it (Old 3DS, no-sound-cache.txt): reads
+ // then go exactly as before. Takes effect at the next start().
+ static void setRamCache(std::size_t limit);
+ static void dropRamCache();
+ struct RamCacheStats { std::uint32_t hits = 0, misses = 0, evicted = 0, heapLow = 0; std::uint64_t hitBytes = 0, missBytes = 0; std::size_t bytes = 0; };
+ static RamCacheStats ramCacheStats();
  struct Impl;
 private:
  SoundSystem() = default;
  Impl* impl_ = nullptr;
+ std::uint32_t carriedMusic_=0xffffffffu;
  std::atomic<bool> running_{false};
 };
 

@@ -7,7 +7,7 @@ volume, no copy), the HOME Menu art is made from the player's own disc
 (home_menu_art.py), and makerom builds the CIA. --cci builds a cartridge
 image of the same content instead, which emulators boot without installing.
 """
-import argparse, hashlib, json, subprocess, sys, tempfile
+import argparse, hashlib, json, shutil, subprocess, sys, tempfile
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[2]
 sys.path[:0]=[str(ROOT/'tools'),str(Path(__file__).parent)]
@@ -36,7 +36,10 @@ def version_number(text,update=False):
 def run(*args):
     subprocess.run([str(a) for a in args],check=True)
 
-def package(cci=False,version='0.1.0',output=None,update=False):
+def package(cci=False,version='0.1.0',output=None,update=False,sd_assets=False):
+    # sd_assets: the application CIA without the game files in its RomFS; the game
+    # reads the copy the builder staged for the SD card. A few MB to install
+    # instead of several GB, and the files are on the card only once (#95, #113).
     # update: the code-only CIA, the same title as the application. Its game files come from the SD card
     # (written by the builder) or the application's own RomFS when that matches;
     # its own HOME Menu art is drawn without the disc and is not what is shown.
@@ -52,7 +55,8 @@ def package(cci=False,version='0.1.0',output=None,update=False):
         art=out/'art-update';art.mkdir(parents=True,exist_ok=True)
         for f in ('icon.icn','banner.bnr'):(art/f).write_bytes((Path(__file__).parent/'art'/f).read_bytes())
     else:
-        icon,banner,sound=home_menu_art.make(art,SOURCE/'movies/title_bgm.wav')
+        # The title music WAV is a cook output kept out of the game files (the sound engine plays it).
+        icon,banner,sound=home_menu_art.make(art,ROOT/'sd-card/3ds/mkw-3ds/movies/title_bgm.wav')
         run(bannertool,'makebanner','-i',banner,'-a',sound,'-o',art/'banner.bnr')
         run(bannertool,'makesmdh','-s',TITLE,'-l',TITLE+' (unofficial port)','-p','mkw-3ds',
             '-i',icon,'-o',art/'icon.icn','-r','regionfree','-f','visible,allow3d,recordusage')
@@ -62,6 +66,16 @@ def package(cci=False,version='0.1.0',output=None,update=False):
     with tempfile.TemporaryDirectory(prefix='mkw-cia-romfs-',dir=(ROOT/'build') if update else SOURCE.resolve().parents[2]) as stage:
         if update:
             (Path(stage)/'update.txt').write_text('Game files are read from sdmc:/3ds/mkw-3ds (made by the builder).\n');assets={}
+            # tools/release/overlay/: small files this update adds to (or replaces in)
+            # the game's own, read by the game from romfs:/overlay/ (src/overlay.cpp).
+            overlay=Path(__file__).parent/'overlay'
+            for f in sorted(p for p in overlay.rglob('*') if p.is_file()) if overlay.is_dir() else []:
+                relative=f.relative_to(overlay)
+                if relative.name=='README.md' or any(part.startswith('.') for part in relative.parts):continue
+                destination=Path(stage)/'overlay'/relative;destination.parent.mkdir(parents=True,exist_ok=True)
+                shutil.copyfile(f,destination)
+        elif sd_assets:
+            (Path(stage)/'sd-assets.txt').write_text('Game files are read from sdmc:/3ds/mkw-3ds (made by the builder).\n');assets={}
         else:
             assets=stage_assets(Path(stage))
             # Which converted game files these are, as on the SD card: updated
@@ -90,5 +104,6 @@ if __name__=='__main__':
     p.add_argument('--version',default=(Path(__file__).parent/'VERSION').read_text().strip())
     p.add_argument('--output',type=Path)
     p.add_argument('--update',action='store_true',help='code-only update CIA (same title, higher version): game files from the SD card, no disc needed')
+    p.add_argument('--sd-assets',action='store_true',help='application CIA whose game files stay on the SD card (not in its RomFS)')
     a=p.parse_args()
-    package(a.cci,a.version,a.output,a.update)
+    package(a.cci,a.version,a.output,a.update,a.sd_assets)

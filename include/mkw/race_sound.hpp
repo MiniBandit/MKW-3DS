@@ -17,12 +17,14 @@ class RaceSound {
 public:
  bool prepareScene();
  bool resourcesReady() const;
- struct Racer { std::uint8_t character = 0, vehicle = 0; bool local = false; };
+ struct Racer { std::uint8_t character = 0, vehicle = 0; bool local = false; std::uint8_t miiVoice = 0; };
  struct Setup {
   unsigned course = 0;        // retail course id (Kinoko::Course)
   unsigned mode = 1;          // RaceConfig game mode: 0 GP, 1 VS, 2 TT, 3 battle
   unsigned lapCount = 3;
   unsigned engineClass = 2;   // 0 50cc, 1 100cc, 2 150cc
+  bool mirror = false;
+  bool coinBattle = false;
   bool preview = false;       // the course preview plays first (retail intro section)
   unsigned racers = 0;
   std::uint32_t graphicsReserve = 2048u * 1024;
@@ -32,6 +34,10 @@ public:
   unsigned stage = 0;         // Kinoko RaceManager stage (0 intro .. 4 all finished)
   unsigned timer = 0;         // RaceManager timer: countdown frames, then race frames
   int currentLap = 0;         // local player's RaceManager currentLap
+  uint8_t battleResultKind=3; //0 MVP,1 winning teammate,2 loss,3 draw.
+  uint8_t battlePointCues=0; // TotalPoint red/blue up/down bits, original231..234.
+  bool resultPointsChanged = false; // CtrlRaceResult / Team displayed integer changed
+  int resultSlideSound = -1; // original result control entry/exit cue
   bool finished = false;      // local player finished the race
   unsigned rank = 1;          // local player's finishing position once finished
   bool star = false, mega = false, shocked = false;   // local kart status bits 63, 79, 71
@@ -46,8 +52,14 @@ public:
  // `actors` (karts, camera) goes to the audio thread's RaceAudioLayer; its
  // sound cues are cleared once the audio thread has the frame.
  void step(const Frame& frame, RaceAudioFrame* actors = nullptr);
+ // The race's first frame is on screen: the first state's music starts
+ // (its stream was prepared under the loading screen).
+ void sceneShown();
+ void previewLeave();          // the preview's fade-out starts (RaceRSARPlayer::Stop)
  void previewEnded();          // the course preview finished or was skipped
  void pause(bool paused);      // RaceRSARPlayer::Pause / Resume
+ void fadeResultMusic(int frames); // The results music fades with the picture.
+ void leaveResults(bool carryMusic); // Retire the racing actors; the ceremony keeps the stream.
  void quit();                  // RaceRSARPlayer::Stop: the race is left
  bool active() const { return active_; }
  // QA: called with a line on every race state change and countdown/lap sound.
@@ -56,6 +68,7 @@ public:
  // Residency chosen at begin() (runtime.log / QA).
  struct Budget { std::uint32_t linearFree = 0, budget = 0, resident = 0, cache = 0; unsigned demoted = 0; };
  const Budget& budget() const { return budget_; }
+ RaceAudioLayer& layer() { return layer_; }
  const RaceAudioLayer& layer() const { return layer_; }
 
  // EGG::AudioTrack: moves linearly to a target over frames.
@@ -81,6 +94,7 @@ public:
  };
 private:
  void setRaceState(int state);
+ void startStateMusic(int state);
  void applyMusic(const MusicOp& op);
  void calcStems();
  void rankHud(unsigned rank);
@@ -93,11 +107,12 @@ private:
  Budget budget_{};
  Bgm bgm_;
  bool active_ = false, paused_ = false;
+ bool musicHeld_ = false;     // begin() .. sceneShown(): the first state's music waits
  int state_ = 0;               // RaceMgr+0x40
  int countdown_ = 0;           // RaceHUD countdown index (0..4)
  int maxLap_ = 1;              // Raceinfo maxLap of the local player
  bool finished_ = false;       // latched until begin(): post-finish audio is music only
- unsigned rank_ = 1;
+ unsigned rank_ = 1,battleResult_=3;
  int alteration_ = 3;          // ItemAlterationMgr state: 0 Mega, 1 Star, 2 shrunk, 3 none
  bool wasMega_ = false, wasStar_ = false;
  float wobble_ = 0;

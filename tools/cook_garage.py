@@ -41,6 +41,12 @@ VEHICLES = {
 # vehicles, then the six unlockable ones.
 VEHICLES_PER_DRIVER = 12
 EXTRA_NAMES = ["handle", "f_sus", "swingarm", "r_sus", "arm_fl", "arm_fr", "arm_rl", "arm_rr", "sus_fr"]
+# The only kart_model.brres CHR0 clips retail binds: its name table at PAL
+# 0x808B58C8 (bound by name, 0x8055DDEC). The bikes' handle_drive is never
+# played (no such string in the game): retail draws each handle in its bind
+# pose at the steered handle matrix, as the menu machine models place it. The
+# Wario Bike's handle_drive also bakes a second handle offset (0,99,82) and tilt.
+RETAIL_KART_CLIPS = ("jump2", "throw", "damage", "sjump", "dash", "jump", "good", "bad", "brake", "shake")
 
 
 def inspect_driver(archive):
@@ -80,7 +86,7 @@ def write_native_garage(choices):
     (ROOT / "include/mkw/garage.hpp").write_text("\n".join(lines))
 
 
-def cook_choice(choice, output, *, source_root=None, export_root=None, models_only=False):
+def cook_choice(choice, output, *, source_root=None, export_root=None, models_only=False, include_driver=True):
     archive = (source_root or ROOT / "assets/vehicles") / choice["prefix"].rstrip("_")
     kart = json.loads((archive / "kart-inventory.json").read_text())
     result = subprocess.run(["node", str(ROOT / "build/export_driver.mjs"),
@@ -89,6 +95,7 @@ def cook_choice(choice, output, *, source_root=None, export_root=None, models_on
     kart_animations = json.loads(result.stdout)["chr0"]
     if any("nodeNames" not in clip for clip in kart_animations):
         raise ValueError("Rebuild the exporter with CHR0 target inventory support")
+    kart_animations = [clip for clip in kart_animations if clip["name"] in RETAIL_KART_CLIPS]
     part_clips = {}
     for model in kart["nodes"]:
         names = {node["name"] for node in model["nodes"]}
@@ -104,6 +111,7 @@ def cook_choice(choice, output, *, source_root=None, export_root=None, models_on
         mapping = {"body": "body", "driver": "model", "tire_fl": front_left, "tire_fr": front_right}
         mapping.update(tire_rl="tire_rl" if "tire_rl" in source_parts else front_left,
                        tire_rr="tire_rr" if "tire_rr" in source_parts else front_right)
+    if not include_driver:mapping.pop("driver")
     mapping.update((part, part) for part in EXTRA_NAMES if part in source_parts)
     choice["extrasMask"] = sum(1 << i for i, name in enumerate(EXTRA_NAMES) if name in source_parts)
     choice["bodyAnimation"] = bool(part_clips.get("body"))
@@ -130,8 +138,6 @@ def cook_choice(choice, output, *, source_root=None, export_root=None, models_on
         command = ["node", str(ROOT / "build/export_brres.mjs"), str(source_file), str(destination), source_model]
         if part == "driver":
             command.extend(["drive", "15"])
-        elif any(clip["name"] == "handle_drive" for clip in part_clips.get(source_model, [])):
-            command.extend(["handle_drive", "15"])
         subprocess.run(command, check=True, stdout=subprocess.DEVNULL,
                        env={**os.environ, 'MKW_RACE_MATERIALS': '1'})
         exported = json.loads((destination / 'model.json').read_text())

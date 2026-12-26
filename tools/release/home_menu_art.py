@@ -4,7 +4,7 @@
 Inputs are this tree's unpacked menu archives (assets/menu-ui, from the
 player's Scene/UI) and the cooked title music (sd-card movies/title_bgm.wav).
 Nothing here ships: the release builder runs it on the player's machine.
-Outputs: icon.png (48x48, the Standard Kart M), banner.png (256x128), banner.wav (16-bit stereo,
+Outputs: icon.png (48x48, the Wii save icon: Mario in his kart), banner.png (256x128), banner.wav (16-bit stereo,
 under 3 s, as the HOME Menu requires).
 """
 import argparse, sys, wave
@@ -33,9 +33,26 @@ def banner(path):
     scene=title_scene();w,h=scene.size;fit=scene.resize((w*128//h,128),Image.LANCZOS)
     out=Image.new('RGBA',(256,128),(255,255,255,255));out.alpha_composite(fit,((256-fit.width)//2,0));out.save(path)
 
+def save_icon():
+    """The Wii save file's icon (Boot/savebanner.tpl, image 1: Mario in his kart,
+    48x48, the HOME Menu icon's own size; #72), or None without that file."""
+    import io,struct
+    from cook_race_items import decode_image,ImageFormat,PaletteFormat
+    path=ROOT/'data/extracted/Boot/savebanner.tpl'
+    if not path.is_file():return None
+    data=path.read_bytes()
+    magic,count,table=struct.unpack_from('>3I',data)
+    if magic!=0x0020AF30 or count<2:return None
+    header,_=struct.unpack_from('>2I',data,table+8)
+    height,width,fmt,pixels=struct.unpack_from('>HHII',data,header)
+    if (width,height)!=(48,48):return None
+    return decode_image(io.BytesIO(data[pixels:]),io.BytesIO(b''),ImageFormat(fmt),PaletteFormat(0),0,width,height).convert('RGBA')
+
 def icon(path):
-    # The Standard Kart M side view from the vehicle select screen (96x50),
-    # centred on white.
+    # The Wii save icon when the disc has it; else the Standard Kart M side view
+    # from the vehicle select screen (96x50), centred on white.
+    if (saved:=save_icon()) is not None:
+        square=Image.new('RGBA',(48,48),(255,255,255,255));square.alpha_composite(saved);square.save(path);return
     kart=decode_tpl(UI/'MenuSingle/control/timg/st_mdf_kart.tpl').convert('RGBA')
     kart=kart.resize((48,48*kart.height//kart.width),Image.LANCZOS)
     square=Image.new('RGBA',(48,48),(255,255,255,255))

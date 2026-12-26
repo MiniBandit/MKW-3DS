@@ -3,16 +3,20 @@
 // Hardware rules (docs/HARDWARE.md, Galaxy/BOTW ports): dspfirm.cdc may be
 // absent (silent run), DSP_FlushDataCache before queueing, and teardown resets
 // channels, drops wave buffer references, then frees memory a frame later.
+#include "mkw/console_model.hpp"
 #include <mkw/sound_system.hpp>
 #include <mkw/sound_scene.hpp>
 #include <mkw/menu_movie_audio.hpp>
 #include <mkw/snd_layout.hpp>
+#include <mkw/snd_short_loop.hpp>
 #include <3ds.h>
 #include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <malloc.h>
+#include <map>
 #include <memory>
 #include <string>
 #include <unistd.h>
@@ -331,19 +335,55 @@ public:
   std::array<ndspWaveBuf, MaxBufs> buf{}; std::array<ndspAdpcmData, MaxBufs> ctx{};
   int bufCount = 0; int lastBuf = -1;
   // manual (bridge) loop
-  const u8* bridge = nullptr; u32 bridgeSamples = 0; const u8* body = nullptr; u32 bodySamples = 0; ndspAdpcmData bodyCtx{};
+  const u8* bridge = nullptr; u32 bridgeSamples = 0; const u8* body = nullptr; u32 bodySamples = 0; ndspAdpcmData bodyCtx{}, bridgeCtx{};
   // stream
   StreamFeed* feed = nullptr; int feedChannel = 0; IoFeed* ownFeed = nullptr;
-  f32 rate = -1, left = -1, right = -1, lpf = -1;
+  f32 rate = -1, lpf = -1; Gains gain{-1, -1, -1, -1};
  };
  std::array<Chan, VoiceMax> ch{};
  u8* bridgePool = nullptr; u32 bridgeUsed = 0;
  static constexpr u32 BridgePoolBytes = 4096;
+ struct PcmLoop {
+  std::vector<u8> encoded;
+  AdpcmParam adpcm; AdpcmLoop loop;
+  u32 first = 0, end = 0;
+  const s16* pcm = nullptr;
+ };
+ std::vector<PcmLoop> pcmLoops;
+ s16* pcmLoopPool = nullptr; u32 pcmLoopUsed = 0;
+ // Fourteen retail references share eight distinct short oscillators;
+ // their exact first-pass + loop PCM uses 16,928 bytes after content dedup.
+ // Lazy bounded pool: do not make the full sound bank resident.
+ static constexpr u32 PcmLoopPoolBytes = 24576;
  u32 underruns = 0;
 
  NdspHardware() { bridgePool = static_cast<u8*>(linearAlloc(BridgePoolBytes)); }
- ~NdspHardware() override { for (int v = 0; v < VoiceMax; ++v) hardStop(v); if (bridgePool) linearFree(bridgePool); }
+ ~NdspHardware() override { for (int v = 0; v < VoiceMax; ++v) hardStop(v); if (bridgePool) linearFree(bridgePool); if (pcmLoopPool) linearFree(pcmLoopPool); }
  int voiceCount() const override { return VoiceMax; }
+
+ const s16* shortLoopPcm(const WaveData& w, int channel) {
+  if (!shortAdpcmLoop(w)) return nullptr;
+  const auto& c = w.channel[channel];
+  // Compare the content, not a bank address: banks can be unloaded and
+  // allocated again between races. Cached PCM remains immutable while
+  // any DSP channel may still reference it.
+  for (const auto& old : pcmLoops)
+   if (old.first == w.loopStart && old.end == w.loopEnd && old.encoded.size() == c.bytes &&
+       old.adpcm.ps == c.adpcm.ps && old.adpcm.yn1 == c.adpcm.yn1 && old.adpcm.yn2 == c.adpcm.yn2 &&
+       old.loop.ps == c.loopParam.ps && old.loop.yn1 == c.loopParam.yn1 && old.loop.yn2 == c.loopParam.yn2 &&
+       !std::memcmp(old.adpcm.coef, c.adpcm.coef, sizeof c.adpcm.coef) &&
+       !std::memcmp(old.encoded.data(), c.data, c.bytes)) return old.pcm;
+  const u32 samples = shortLoopSamples(w);
+  if ((pcmLoopUsed + samples) * sizeof(s16) > PcmLoopPoolBytes) return nullptr;
+  if (!pcmLoopPool) pcmLoopPool = static_cast<s16*>(linearMemAlign(PcmLoopPoolBytes, 32));
+  if (!pcmLoopPool) return nullptr;
+  s16* pcm = pcmLoopPool + pcmLoopUsed;
+  if (!decodeShortLoop(w, channel, pcm)) return nullptr;
+  DSP_FlushDataCache(pcm, samples * sizeof(s16));
+  pcmLoops.push_back({std::vector<u8>(c.data, c.data + c.bytes), c.adpcm, c.loopParam, w.loopStart, w.loopEnd, pcm});
+  pcmLoopUsed += samples;
+  return pcm;
+ }
 
  const u8* bridgeData(const LoopBridge* b) {
   // Copy each distinct bridge frame once into DSP-visible memory.
@@ -361,7 +401,7 @@ public:
   Chan& c = ch[v];
   if (c.ownFeed) { if (retireFeed) retireFeed(feedCtx, c.ownFeed); else delete c.ownFeed; c.ownFeed = nullptr; }
   c.mode = Chan::Idle; c.bufCount = 0; c.lastBuf = -1; c.feed = nullptr; c.manualLoop = false; c.pendingStart = false; c.paused = false;
-  c.rate = c.left = c.right = c.lpf = -1;
+  c.rate = c.lpf = -1; c.gain = {-1, -1, -1, -1};
   for (auto& b : c.buf) b = ndspWaveBuf{};
  }
  void setupChannel(int v, u8 format, const s16* coef, u32 rate) {
@@ -398,6 +438,18 @@ public:
    refillStream(v);
    return;
   }
+  if (const s16* pcm = shortLoopPcm(w, channel)) {
+   // Short retail oscillators include GOAL (43 samples) and LAP (340).
+   // High notes exhaust the old bridge/body queue within DSP frames.
+   // Keep its exact decoded samples, loop length, rate and sequence pitch.
+   setupChannel(v, 1, nullptr, w.rate);
+   c.mode = Chan::Wave; c.pendingStart = true;
+   if (offset >= w.loopEnd) offset = 0;
+   offset = offset / 14 * 14;
+   queue(v, reinterpret_cast<const u8*>(pcm + offset), w.loopEnd - offset, false, nullptr);
+   queue(v, reinterpret_cast<const u8*>(pcm + shortLoopOffset(w)), w.loopEnd - w.loopStart, true, nullptr);
+   return;
+  }
   setupChannel(v, w.format, wc.adpcm.coef, w.rate);
   c.mode = Chan::Wave; c.pendingStart = true;
   const u8* data = wc.data; const u32 end = w.loopEnd;
@@ -423,6 +475,7 @@ public:
    c.body = at(bodyStart); c.bodySamples = end - bodyStart;
    c.bodyCtx = br ? ndspAdpcmData{br->bodyPs, br->bodyYn1, br->bodyYn2} : ndspAdpcmData{data[bodyStart / 14 * 8], wc.loopParam.yn1, wc.loopParam.yn2};
    c.bridge = br ? bridgeData(br) : nullptr; c.bridgeSamples = br ? br->samples : 0;
+   c.bridgeCtx = loopCtx; // each bridge starts at the authored loop decoder history
    refillManual(v);
    return;
   }
@@ -436,7 +489,7 @@ public:
   for (int i = 0; i < c.bufCount; ++i) if (c.buf[i].status == NDSP_WBUF_QUEUED || c.buf[i].status == NDSP_WBUF_PLAYING) ++queued;
   // Keep at least two loop iterations queued (bridge + body pairs).
   while (queued + 2 <= MaxBufs && queued < 4) {
-   if (c.bridge && c.bridgeSamples) { if (!queue(v, c.bridge, c.bridgeSamples, false, nullptr)) break; ++queued; }
+   if (c.bridge && c.bridgeSamples) { if (!queue(v, c.bridge, c.bridgeSamples, false, &c.bridgeCtx)) break; ++queued; }
    if (!queue(v, c.body, c.bodySamples, false, &c.bodyCtx)) break; ++queued;
   }
  }
@@ -466,10 +519,13 @@ public:
   for (int i = 0; i < c.bufCount; ++i) if (c.buf[i].data_vaddr && c.buf[i].status != NDSP_WBUF_FREE) { c.feed->consumed(c.feedChannel, static_cast<const u8*>(c.buf[i].data_vaddr)); c.buf[i].data_vaddr = nullptr; }
  }
  void pause(int v, bool p) override { if (!ch[v].reserved) { ch[v].paused = p; if (!ch[v].pendingStart) ndspChnSetPaused(v, p); } }
- void set(int v, f32 rate, f32 left, f32 right, f32 lpfHz) override {
+ void set(int v, f32 rate, const Gains& g, f32 lpfHz) override {
   Chan& c = ch[v]; if (c.reserved || c.mode == Chan::Idle) return;
   if (rate != c.rate) { ndspChnSetRate(v, std::clamp(rate, 1.0f, 192000.0f)); c.rate = rate; }
-  if (left != c.left || right != c.right) { float mix[12] = {}; mix[0] = left; mix[1] = right; ndspChnSetMix(v, mix); c.left = left; c.right = right; }
+  // NDSP main bus: front left, front right, back left, back right.
+  if (g.left != c.gain.left || g.right != c.gain.right || g.rearLeft != c.gain.rearLeft || g.rearRight != c.gain.rearRight) {
+   float mix[12] = {}; mix[0] = g.left; mix[1] = g.right; mix[2] = g.rearLeft; mix[3] = g.rearRight; ndspChnSetMix(v, mix); c.gain = g;
+  }
   if (lpfHz != c.lpf) {
    if (lpfHz > 0) { ndspChnIirMonoSetParamsLowPassFilter(v, lpfHz); ndspChnIirMonoSetEnable(v, true); }
    else ndspChnIirMonoSetEnable(v, false);
@@ -486,7 +542,10 @@ public:
    return true;
   }
   for (int i = 0; i < c.bufCount; ++i) if (c.buf[i].looping && c.buf[i].status != NDSP_WBUF_FREE) return false;
-  return c.lastBuf < 0 || c.buf[c.lastBuf].status == NDSP_WBUF_DONE || !ndspChnIsPlaying(v);
+  // The DSP's channel-playing bit is sampled asynchronously. It can still
+  // be false with a valid queued buffer (or while resume is being applied).
+  // Only the terminal wave buffer proves that this one-shot has drained.
+  return c.lastBuf < 0 || c.buf[c.lastBuf].status == NDSP_WBUF_DONE;
  }
  void commit() override {
   for (int v = 0; v < VoiceMax; ++v) {
@@ -505,13 +564,77 @@ template <class T, int N> struct Ring {
  bool push(const T& t) { const u32 h = head.load(std::memory_order_relaxed); if (h - tail.load(std::memory_order_acquire) >= N) return false; items[h % N] = t; head.store(h + 1, std::memory_order_release); return true; }
  bool pop(T& t) { const u32 tl = tail.load(std::memory_order_relaxed); if (tl == head.load(std::memory_order_acquire)) return false; t = items[tl % N]; tail.store(tl + 1, std::memory_order_release); return true; }
 };
+
+// Race wave RAM cache (New 3DS; off: no-sound-cache.txt). The engine stops
+// between races and frees every wave, so each race read its ~3.7 MB from
+// revo_kart.brsar again. Here every BRSAR range a load reads stays on the
+// heap across engine restarts, keyed by BRSAR offset: a later read inside a
+// kept range is a copy. The waves still go to their LINEAR buffers as before.
+// Least recently used ranges go past the limit; nothing is kept while less
+// than KeepFree of heap would be left.
+struct WaveRamCache {
+ static constexpr size_t KeepFree = 12u << 20;
+ struct Range { std::unique_ptr<u8[]> data; u32 size = 0, used = 0; };
+ LightLock lock; std::map<u32, Range> ranges; size_t bytes = 0, limit = 0; u32 clock = 0;
+ SoundSystem::RamCacheStats stats{};
+ WaveRamCache() { LightLock_Init(&lock); }
+ bool read(void* dst, u32 offset, u32 size) {
+  LightLock_Lock(&lock);
+  bool hit = false;
+  auto it = ranges.upper_bound(offset);
+  if (limit && it != ranges.begin()) {
+   --it;
+   if (u64(offset) + size <= u64(it->first) + it->second.size) {
+    std::memcpy(dst, it->second.data.get() + (offset - it->first), size);
+    it->second.used = ++clock; hit = true;
+    ++stats.hits; stats.hitBytes += size;
+   }
+  }
+  if (!hit) { ++stats.misses; stats.missBytes += size; }
+  LightLock_Unlock(&lock);
+  return hit;
+ }
+ void keep(const void* src, u32 offset, u32 size) {
+  LightLock_Lock(&lock);
+  // A longer read at a kept offset (a wave's whole RWAV header after its first
+  // 0x20 bytes) replaces the shorter range.
+  if (auto same = ranges.find(offset); same != ranges.end() && same->second.size < size) { bytes -= same->second.size; ranges.erase(same); }
+  if (limit && size && size <= limit && !ranges.count(offset)) {
+   while (bytes + size > limit && !ranges.empty()) {
+    auto oldest = ranges.begin();
+    for (auto it = ranges.begin(); it != ranges.end(); ++it) if (it->second.used < oldest->second.used) oldest = it;
+    bytes -= oldest->second.size; ranges.erase(oldest); ++stats.evicted;
+   }
+   const struct mallinfo m = mallinfo();
+   const size_t heap = envGetHeapSize(), used = size_t(m.arena) - size_t(m.fordblks);
+   if (heap > used && heap - used >= size_t(size) + KeepFree) {
+    Range r; r.data.reset(new (std::nothrow) u8[size]);
+    if (r.data) { std::memcpy(r.data.get(), src, size); r.size = size; r.used = ++clock; ranges.emplace(offset, std::move(r)); bytes += size; }
+   } else ++stats.heapLow;
+  }
+  LightLock_Unlock(&lock);
+ }
+ void configure(size_t newLimit) {
+  LightLock_Lock(&lock);
+  limit = newLimit;
+  if (!limit) { ranges.clear(); bytes = 0; }
+  LightLock_Unlock(&lock);
+ }
+ void clear() { LightLock_Lock(&lock); ranges.clear(); bytes = 0; LightLock_Unlock(&lock); }
+ bool on() { LightLock_Lock(&lock); const bool o = limit != 0; LightLock_Unlock(&lock); return o; }
+};
+WaveRamCache& waveRamCache() { static WaveRamCache c; return c; }
 }
 
 // ======================================================================
 struct SoundSystem::Impl {
- std::string root;
  Archive archive; Engine engine; std::unique_ptr<NdspHardware> hw;
  FILE* brsar = nullptr;
+ // With the wave RAM cache on: scene reads go through it, on their own
+ // unbuffered handle (each piece one request of exactly its bytes; brsar's
+ // 32 KB buffer was refilled whole after every seek), in 256 KB pieces
+ // while no stream needs refills.
+ FILE* sceneFile = nullptr;
  Thread audioThread = nullptr, ioThread = nullptr;
  LightEvent frameEvent, ioEvent;
  std::atomic<bool> quit{false};
@@ -522,6 +645,8 @@ struct SoundSystem::Impl {
  std::array<u32, SoundSystem::TrackedSlots> slotPosted{};
  u32 postSeq = 0;
  std::atomic<u32> attachedBits{0}, handledSeq{0};
+ std::atomic<u32> ledCues{0};
+ std::atomic<u32> warningUntilMs{0};u32 warningNoteSerial=0;
  u32 runSeq = 0;
  SoundLayer* layer = nullptr; std::atomic<SoundLayer*> pendingLayer{nullptr}; std::atomic<bool> layerChanged{false};
  // ---- residency
@@ -645,7 +770,7 @@ struct SoundSystem::Impl {
  LightLock streamLock; std::vector<IoFeed*> feeds;
  // ---- stats
  std::atomic<u32> statFrames{0}; f32 audioMs = 0, audioPeak = 0;
- f32 audioClock = 0, lastGameFrameMs = 0, acc = 0; u32 lastDspFrame = 0;
+ f32 audioClock = 0, basicAcc = 0, acc = 0; u32 lastDspFrame = 0;
  LightLock statLock; Stats published{};
  std::atomic<int> reserveRequest{-1}; std::atomic<int> reservedChannel{-1}; std::atomic<int> releaseRequest{-1};
 
@@ -661,7 +786,7 @@ struct SoundSystem::Impl {
   lf->fileId = id;
   if (f->mainSize) {
    lf->main.resize(f->mainSize);
-   if (std::fseek(brsar, long(f->mainOffset), SEEK_SET) || std::fread(lf->main.data(), 1, f->mainSize, brsar) != f->mainSize) return false;
+   if (!readChunked(lf->main.data(), f->mainOffset, f->mainSize)) return false;
   }
   std::vector<u8> mask;
   LightLock_Lock(&fileLock); mask = files[id].mask; LightLock_Unlock(&fileLock);
@@ -705,10 +830,10 @@ struct SoundSystem::Impl {
    plan[i].offset = e->offset; plan[i].size = e->size;
    if (e->size > StreamThreshold) {
     u8 rh[0x20];
-    if (std::fseek(brsar, long(f.waveOffset + e->offset), SEEK_SET) || std::fread(rh, 1, sizeof rh, brsar) != sizeof rh || std::memcmp(rh, "RWAV", 4)) return false;
+    if (!readHeader(rh, f.waveOffset + e->offset, sizeof rh) || std::memcmp(rh, "RWAV", 4)) return false;
     LoadedFile::Streamed st; st.index = i;
     st.header.resize(be32(rh + 0x18) + 8);
-    if (std::fseek(brsar, long(f.waveOffset + e->offset), SEEK_SET) || std::fread(st.header.data(), 1, st.header.size(), brsar) != st.header.size()) return false;
+    if (!readHeader(st.header.data(), f.waveOffset + e->offset, u32(st.header.size()))) return false;
     WaveData& w = streamInfo[i];
     if (!parseRwav(st.header.data(), u32(st.header.size()), w, false) || w.format != 2) return false;
     const u32 channelBytes = (w.loopEnd + 13) / 14 * 8;
@@ -757,16 +882,32 @@ struct SoundSystem::Impl {
  }
  // Large scene reads in pieces, keeping stream refills prompt in between.
  bool readChunked(void* dst, u32 offset, u32 size) {
-  std::clearerr(brsar);
-  constexpr u32 Piece = 64 * 1024;
+  if (sceneFile) {
+   auto& cache = waveRamCache();
+   if (cache.read(dst, offset, size)) return true;
+   if (!readPieces(sceneFile, dst, offset, size)) return false;
+   cache.keep(dst, offset, size);
+   return true;
+  }
+  return readPieces(brsar, dst, offset, size);
+ }
+ bool readPieces(FILE* file, void* dst, u32 offset, u32 size) {
+  std::clearerr(file);
   u8* out = static_cast<u8*>(dst);
   for (u32 done = 0; done < size;) {
-   const u32 n = std::min(Piece, size - done);
-   if (std::fseek(brsar, long(offset + done), SEEK_SET) || std::fread(out + done, 1, n, brsar) != n) return false;
+   u32 piece = 16 * 1024;
+   if (file == sceneFile) { LightLock_Lock(&streamLock); if (feeds.empty()) piece = 256 * 1024; LightLock_Unlock(&streamLock); }
+   const u32 n = std::min(piece, size - done);
+   if (std::fseek(file, long(offset + done), SEEK_SET) || std::fread(out + done, 1, n, file) != n) return false;
    done += n;
    pumpFeeds();
   }
   return true;
+ }
+ // A streamed wave's RWAV header bytes (through the RAM cache when it is on).
+ bool readHeader(void* dst, u32 offset, u32 size) {
+  if (sceneFile) return readChunked(dst, offset, size);
+  return !std::fseek(brsar, long(offset), SEEK_SET) && std::fread(dst, 1, size, brsar) == size;
  }
  void ioLoop() {
   while (!quit.load()) {
@@ -820,6 +961,14 @@ struct SoundSystem::Impl {
   Handle temp{};
   switch (c.type) {
   case SoundCommand::Start: engine.startSound(h ? *h : temp, c.id); break;
+  case SoundCommand::StartMusic:
+   // One queue item owns both retirement and replacement. A detached or
+   // fading old menu handle cannot leave a second BGM on this player.
+   if (const auto* entry=archive.sound(c.id)) {
+    engine.stopPlayer(entry->playerId,0);
+    engine.startSound(h ? *h : temp,c.id);
+   }
+   break;
   case SoundCommand::Hold: if (h) engine.holdSound(*h, c.id); break;
   case SoundCommand::Stop: if (h) engine.stop(*h, c.frames); break;
   case SoundCommand::Pause: if (h) engine.pause(*h, c.value != 0, c.frames); break;
@@ -839,12 +988,16 @@ struct SoundSystem::Impl {
   case SoundCommand::Layer: gameFrame(true); break;
   case SoundCommand::Prepare: { StartInfo si; si.startOffsetSamples = u32(c.frames); engine.prepareSound(h ? *h : temp, c.id, &si); break; }
   case SoundCommand::StartPrepared: if (h) engine.startPrepared(*h); break;
+  case SoundCommand::MoveSlot:
+   if(h&&c.id<slots.size()&&c.id!=c.slot){engine.stop(slots[c.id],0);slots[c.id]=*h;*h=Handle{};}
+   break;
   }
  }
  void gameFrame(bool fromGame) {
   if (layer && fromGame) layer->gameFrame(engine);
-  engine.updateGameFrame();
-  lastGameFrameMs = audioClock;
+  // Main-thread frames refresh actors/HoldSound only. BasicSound fades and
+  // stream automation keep their own real-time cadence during save/load.
+  if (fromGame) engine.updateHoldFrame();
  }
  void audioLoop() {
   lastDspFrame = ndspGetFrameCount();
@@ -892,12 +1045,22 @@ struct SoundSystem::Impl {
    const u32 frame = ndspGetFrameCount();
    u32 elapsed = frame - lastDspFrame; lastDspFrame = frame;
    if (elapsed > 40) elapsed = 40; // after a long stall do not burst through seconds of sequence
-   acc += elapsed * DspFrameMs; audioClock += elapsed * DspFrameMs;
-   // A stalled game (synchronous race load) still needs fades to progress:
-   // after 50 ms without a game frame, advance BasicSound at 60 Hz.
-   if (audioClock - lastGameFrameMs > 50.0f) while (audioClock - lastGameFrameMs > 16.667f) { const f32 keep = lastGameFrameMs + 16.667f; gameFrame(false); lastGameFrameMs = keep; }
-   while (acc >= f32(SoundFrameMs)) { engine.updateSoundFrame(); acc -= SoundFrameMs; }
+   audioClock += elapsed * DspFrameMs;
+   // Interleave the original BasicSound (60 Hz) and SoundThread (3 ms)
+   // updates. Never freeze automation for the first 50 ms of a save, and
+   // never replay game-frame automation when the main thread resumes.
+   acc += elapsed * DspFrameMs;
+   while (acc >= f32(SoundFrameMs)) {
+    basicAcc += SoundFrameMs;
+    if (basicAcc >= 1000.f/60.f) {
+     engine.updateGameFrame(false); basicAcc -= 1000.f/60.f;
+    }
+    engine.updateSoundFrame(); acc -= SoundFrameMs;
+   }
    hw->commit();
+   if(const u32 cues=engine.takeLedCues())ledCues.fetch_or(cues,std::memory_order_release);
+   const u32 notes=engine.warningNoteSerial();
+   if(notes!=warningNoteSerial){warningNoteSerial=notes;warningUntilMs.store(u32(osGetTime())+100u,std::memory_order_release);}
    // Slot states for the main thread: bits first, then the sequence they cover.
    u32 bits = 0;
    for (int i = 1; i < SoundSystem::TrackedSlots; ++i) if (engine.attached(slots[i])) bits |= 1u << i;
@@ -915,6 +1078,7 @@ struct SoundSystem::Impl {
     st.underruns = hw->underruns; st.audioMs = audioMs; st.audioPeakMs = audioPeak; st.frames = statFrames.load();
     st.cacheBytes = cache.arenaBytes; st.cacheUsed = cache.used(); st.cacheLoads = cache.loads; st.cacheEvictions = cache.evictions;
     st.lastMissingSound = es.lastMissingSound; st.lastMissingFile = es.lastMissingFile; st.lastMissingWave = es.lastMissingWave;
+    st.failNoInfo = es.failNoInfo; st.failNoSlot = es.failNoSlot; st.failSetup = es.failSetup; st.failWaves = es.failWaves; st.failStream = es.failStream; st.lastFailedSound = es.lastFailedSound;
     LightLock_Lock(&statLock); published = st; LightLock_Unlock(&statLock);
    }
    LightEvent_Signal(&ioEvent);
@@ -936,7 +1100,9 @@ struct SoundSystem::Impl {
  }
  static std::unique_ptr<StreamFeed> openStream(void* ctx, const char* path, u32 startSample) {
   auto* self = static_cast<Impl*>(ctx);
-  char full[256]; std::snprintf(full, sizeof full, "%saudio/%s", self->root.c_str(), path);
+  // Relative to the asset folder (the working directory), so fopen finds the
+  // stream in stream.pak (asset_pack.hpp openFile only serves relative paths).
+  char full[256]; std::snprintf(full, sizeof full, "audio/%s", path);
   auto* feed = new BrstmFeed();
   feed->path = full; feed->startAt = startSample;
   LightLock_Lock(&self->streamLock); self->feeds.push_back(feed); LightLock_Unlock(&self->streamLock);
@@ -967,9 +1133,6 @@ bool SoundSystem::start() {
  MenuMovieAudio::initialize();
  if (!MenuMovieAudio::dspReady()) return false;
  auto* s = new Impl();
- // Asset root: the process chdir()s to it at boot (main.cpp).
- char cwd[256] = {};
- if (getcwd(cwd, sizeof cwd - 1)) { s->root = cwd; if (!s->root.empty() && s->root.back() != '/') s->root += '/'; }
  std::vector<u8> arc;
  if (FILE* f = std::fopen("audio/sound.arc", "rb")) {
   std::fseek(f, 0, SEEK_END); const long n = std::ftell(f); std::fseek(f, 0, SEEK_SET);
@@ -987,29 +1150,38 @@ bool SoundSystem::start() {
   delete s; return false;
  }
  std::setvbuf(s->brsar, nullptr, _IOFBF, 32 * 1024);
+ if (waveRamCache().on()) {
+  s->sceneFile = std::fopen("audio/revo_kart.brsar", "rb");
+  if (s->sceneFile) std::setvbuf(s->sceneFile, nullptr, _IONBF, 0);
+ }
  s->files.resize(s->archive.fileCount());
  s->hw = std::make_unique<NdspHardware>();
  s->hw->addFeed = &Impl::addFeed; s->hw->retireFeed = &Impl::retireFeed; s->hw->feedCtx = s;
  s->engine.setup(&s->archive, s->hw.get());
  s->engine.setStreamOpener(&Impl::openStream, s);
  s->engine.setResidency(&s->cache);
- ndspSetOutputMode(NDSP_OUTPUT_STEREO);
+ // System Settings sound: retail NW4R mixes for mono, stereo or surround. The
+ // 3DS surround mode has four discrete channels (front and rear pairs), so it
+ // takes NW4R's plain surround mix, not DPL2's pan correction for a Pro Logic
+ // II encoder and receiver (that leaks side sounds into the opposite rear).
+ {const int mode=MenuMovieAudio::outputMode();ndspSetOutputMode(ndspOutputMode(mode));
+  s->engine.setOutputMode(mode==NDSP_OUTPUT_MONO?OutputMono:mode==NDSP_OUTPUT_SURROUND?OutputSurround:OutputStereo);}
  ndspSetClippingMode(NDSP_CLIP_SOFT);
  // Threads: New 3DS core 2; Old 3DS core 1 with an explicit app time limit
  // (the system core is time sliced; docs/AUDIO_SOURCE.md); else core 0
  // above the main thread (short bursts once per DSP frame).
  s32 mainPriority = 0x30; svcGetThreadPriority(&mainPriority, CUR_THREAD_HANDLE);
- bool n3ds = false; APT_CheckNew3DS(&n3ds);
+ bool n3ds=mkw::isNew3ds();
  int core = n3ds ? 2 : 1;
  if (!n3ds) { u32 limit = 0; APT_GetAppCpuTimeLimit(&limit); if (limit < 30) APT_SetAppCpuTimeLimit(30); }
  s->audioThread = threadCreate(&Impl::audioEntry, s, 32 * 1024, 0x18, core, false);
- if (s->audioThread) s->ioThread = threadCreate(&Impl::ioEntry, s, 32 * 1024, 0x19, core, false);
+ if (s->audioThread) s->ioThread = threadCreate(&Impl::ioEntry, s, 32 * 1024, 0x18, core, false);
  if (!s->audioThread || !s->ioThread) {
   s->quit.store(true);
   if (s->audioThread) { LightEvent_Signal(&s->frameEvent); threadJoin(s->audioThread, U64_MAX); threadFree(s->audioThread); s->audioThread = nullptr; }
   s->quit.store(false); core = 0;
-  s->audioThread = threadCreate(&Impl::audioEntry, s, 32 * 1024, std::max<s32>(0x18, mainPriority - 1), 0, false);
-  s->ioThread = threadCreate(&Impl::ioEntry, s, 32 * 1024, std::min<s32>(0x3F, mainPriority + 1), 0, false);
+  s->audioThread = threadCreate(&Impl::audioEntry, s, 32 * 1024, 0x18, 0, false);
+  s->ioThread = threadCreate(&Impl::ioEntry, s, 32 * 1024, 0x18, 0, false);
  }
  if (!s->audioThread || !s->ioThread) {
   // Either fallback thread may have started on its own. Join it before
@@ -1020,6 +1192,7 @@ bool SoundSystem::start() {
   if (s->audioThread) { threadJoin(s->audioThread, U64_MAX); threadFree(s->audioThread); s->audioThread = nullptr; }
   if (s->ioThread) { threadJoin(s->ioThread, U64_MAX); threadFree(s->ioThread); s->ioThread = nullptr; }
   if (s->brsar) std::fclose(s->brsar);
+  if (s->sceneFile) std::fclose(s->sceneFile);
   delete s; return false;
  }
  ndspSetCallback(&Impl::dspCallback, s);
@@ -1034,6 +1207,7 @@ bool SoundSystem::start() {
 }
 
 void SoundSystem::stop() {
+ carriedMusic_=InvalidId;
  if (!impl_) return;
  running_.store(false);
  auto* s = impl_;
@@ -1053,10 +1227,20 @@ void SoundSystem::stop() {
  for (auto& f : s->files) if (f.data && f.data->waves) linearFree(f.data->waves);
  if (s->cache.arena) linearFree(s->cache.arena);
  if (s->brsar) std::fclose(s->brsar);
+ if (s->sceneFile) std::fclose(s->sceneFile);
  delete s; impl_ = nullptr;
 }
 
 
+void SoundSystem::carryMusic(u32 soundId,std::uint16_t fromSlot){
+ if(!impl_||soundId==InvalidId||!fromSlot)return;
+ carriedMusic_=soundId;
+ SoundCommand c;c.type=SoundCommand::MoveSlot;c.slot=fromSlot;c.id=30;post(c);
+}
+void SoundSystem::finishCarriedMusic(int frames){
+ if(carriedMusic_==InvalidId)return;
+ stopSlot(30,frames);carriedMusic_=InvalidId;
+}
 void SoundSystem::loadScene(const u32* groups, int count, int keepMs, const u32* skip, int skipCount) {
  Scene sc; sc.groups = groups; sc.groupCount = count; sc.keepMs = keepMs; sc.skipFiles = skip; sc.skipCount = skipCount;
  loadScene(sc);
@@ -1064,7 +1248,7 @@ void SoundSystem::loadScene(const u32* groups, int count, int keepMs, const u32*
 void SoundSystem::loadScene(const Scene& sc) {
  if (!impl_) return;
  auto& s = *impl_;
- ScenePlan plan = planSoundScene(s.archive, sc);
+ ScenePlan plan = planSoundScene(s.archive, sc,carriedMusic_);
  LightLock_Lock(&s.fileLock);
  for (u32 f : s.sceneFiles) if (std::find(plan.files.begin(), plan.files.end(), f) == plan.files.end()) { s.files[f].wanted = false; s.dropFiles.push({f, f32(sc.keepMs)}); }
  for (size_t i = 0; i < plan.files.size(); ++i) {
@@ -1088,7 +1272,7 @@ u32 SoundSystem::streamBytes(u32 soundId) const {
 u32 SoundSystem::residentBytes(const Scene& sc) const {
  if (!impl_) return 0;
  const Archive& a = impl_->archive;
- const ScenePlan plan = planSoundScene(a, sc);
+ const ScenePlan plan = planSoundScene(a, sc,carriedMusic_);
  u32 total = 0;
  for (size_t i = 0; i < plan.files.size(); ++i) {
   const FileEntry* f = a.file(plan.files[i]);
@@ -1115,8 +1299,14 @@ void SoundSystem::post(const SoundCommand& command) {
  if (!impl_) return;
  SoundCommand c = command;
  c.seq = ++impl_->postSeq;
- if (c.slot < TrackedSlots && (c.type == SoundCommand::Start || c.type == SoundCommand::Hold || c.type == SoundCommand::Prepare)) impl_->slotPosted[c.slot] = c.seq;
+ if (c.slot < TrackedSlots && (c.type == SoundCommand::Start || c.type == SoundCommand::StartMusic || c.type == SoundCommand::Hold || c.type == SoundCommand::Prepare)) impl_->slotPosted[c.slot] = c.seq;
  if (!impl_->commands.push(c) && c.slot < TrackedSlots && impl_->slotPosted[c.slot] == c.seq) impl_->slotPosted[c.slot] = 0;
+}
+std::uint32_t SoundSystem::takeLedCues(){return impl_?impl_->ledCues.exchange(0,std::memory_order_acq_rel):0;}
+bool SoundSystem::warningLedPulse() const {
+ if(!available()||!impl_)return false;
+ const u32 until=impl_->warningUntilMs.load(std::memory_order_acquire);
+ const u32 left=until-u32(osGetTime());return until&&left>0&&left<=100;
 }
 bool SoundSystem::slotAttached(std::uint16_t slot) const {
  if (!impl_ || slot == 0 || slot >= TrackedSlots) return false;
@@ -1134,6 +1324,11 @@ int SoundSystem::reserveChannel() {
  return current;
 }
 void SoundSystem::releaseChannel(int channel) { if (impl_ && channel >= 0) { impl_->releaseRequest.store(channel); impl_->reservedChannel.store(-1); } }
+void SoundSystem::setRamCache(std::size_t limit) { waveRamCache().configure(limit); }
+void SoundSystem::dropRamCache() { waveRamCache().clear(); }
+SoundSystem::RamCacheStats SoundSystem::ramCacheStats() {
+ auto& c = waveRamCache(); LightLock_Lock(&c.lock); RamCacheStats out = c.stats; out.bytes = c.bytes; LightLock_Unlock(&c.lock); return out;
+}
 SoundSystem::Stats SoundSystem::stats() const {
  Stats out; if (!impl_) return out;
  LightLock_Lock(&impl_->statLock); out = impl_->published; LightLock_Unlock(&impl_->statLock);

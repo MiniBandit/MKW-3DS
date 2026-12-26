@@ -1,14 +1,19 @@
 #include <mkw/race_grid.hpp>
+#include <mkw/battle_route.hpp>
 #include <mkw/bullet_bill.hpp>
+#include <mkw/mii_garage.hpp>
 #include <mkw/garage.hpp>
+#include <mkw/race_teams.hpp>
 #include <game/system/RaceConfig.hh>
 #include <game/system/RaceManager.hh>
 #include <game/system/KPadDirector.hh>
 #include <game/system/ResourceManager.hh>
+#include <game/system/CourseMap.hh>
 #include <game/kart/KartObjectManager.hh>
 #include <game/kart/KartMove.hh>
 #include <game/kart/KartCollide.hh>
 #include <game/kart/KartPhysics.hh>
+#include <game/field/CollisionDirector.hh>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -21,11 +26,46 @@ uint32_t be32(const uint8_t* b){return uint32_t(b[0])<<24|uint32_t(b[1])<<16|uin
 float beFloat(const uint8_t* b){uint32_t v=be32(b);float f;std::memcpy(&f,&v,4);return f;}
 bool finite(Vec3 p){return std::isfinite(p.x)&&std::isfinite(p.y)&&std::isfinite(p.z);}
 Vec3 native(const Kinoko::EGG::Vector3f& p){return {p.x,p.y,p.z};}
+// Killer route-plane normal (USA805b2964). Non-pushing query keeps the
+// kart's collision-entry array; detach/restore its optional no-bounce output.
+Vec3 bulletRouteNormal(Vec3 start,Vec3 end){
+    using namespace Kinoko;
+    Field::CollisionInfo info{};
+    auto* course=Field::CourseColMgr::Instance();
+    auto* saved=course->noBounceWallInfo();course->clearNoBounceWallInfo();
+    const bool hit=Field::CollisionDirector::Instance()->checkSphereFull(100.f,
+        EGG::Vector3f(start.x,start.y,start.z),EGG::Vector3f::inf,
+        Field::KCLTypeMask(0x20e80fff),&info,nullptr,0);
+    course->setNoBounceWallInfo(saved);
+    if(hit&&info.floorDist>-std::numeric_limits<float>::min())return native(info.floorNrm);
+    const Vec3 route=start-end;
+    return normalized(cross(cross(route,{0,1,0}),route),{});
+}
+// Retail keeps vehicle/BSP ground support beneath Killer's visual offset.
+// The 3DS controller runs before the ordinary kart pass: resolve that support
+// explicitly at both integration boundaries, while an actual gap keeps the
+// authored ITPT flight controller. Never fabricate a floor or use the ITPT Y as terrain.
+bool supportBullet(Kinoko::Kart::KartObject* kart){
+    using namespace Kinoko;
+    if(kart->status().onBit(Kart::eStatus::BeforeRespawn,Kart::eStatus::InRespawn,Kart::eStatus::InCannon))return false;
+    const float height=kart->bsp().initialYPos*kart->scale().y;
+    const float radius=std::clamp(height+75.f,100.f,200.f);
+    Field::CollisionInfo info{};auto* course=Field::CourseColMgr::Instance();auto* saved=course->noBounceWallInfo();course->clearNoBounceWallInfo();
+    const bool hit=Field::CollisionDirector::Instance()->checkSphereFull(radius,kart->pos(),EGG::Vector3f::inf,Field::KCLTypeMask(KCL_TYPE_DRIVER_FLOOR),&info,nullptr,0);
+    course->setNoBounceWallInfo(saved);
+    if(!hit||info.floorDist<0||info.floorNrm.y<.2f){kart->move()->setBulletGroundContact(false);return false;}
+    const auto position=kart->pos()+info.floorNrm*(height-(radius-info.floorDist));
+    kart->setPos(position);kart->physics()->updatePose();
+    kart->move()->setBulletGroundContact(true,info.floorNrm);
+    auto vel=kart->dynamics()->extVel();vel-=info.floorNrm*vel.dot(info.floorNrm);kart->dynamics()->setExtVel(vel);
+    kart->dynamics()->setNoGravity(false);
+    return true;
+}
 float horizontalProjection(Vec3 p,Vec3 a,Vec3 b){p.y=a.y=b.y=0;const Vec3 d=b-a;const float n=dot(d,d);return n>0.001f?dot(p-a,d)/n:1.f;}
 float projection(Vec3 p,Vec3 a,Vec3 b){const Vec3 d=b-a;const float n=dot(d,d);return n>0.001f?dot(p-a,d)/n:1.f;}
 }
 
-bool EnemyRoute::load(const void* bytes,size_t size,bool itemPath){
+bool EnemyRoute::load(const void* bytes,size_t size,bool itemPath,bool battle){
     clear();if(!bytes||size<16)return false;
     const auto* b=static_cast<const uint8_t*>(bytes);
     if(std::memcmp(b,"RKMD",4)||be32(b+4)>size||be32(b+4)<16)return false;
@@ -56,7 +96,11 @@ bool EnemyRoute::load(const void* bytes,size_t size,bool itemPath){
             // ENPT group-entry setting 1 requires a cutting item. Our CPU
             // driver cannot guarantee that item is held/used at entry, so use
             // ordinary branches. ITPT setting 1 has different semantics.
-            v.requiresBoost=!itemPath&&points[start].setting1==1;
+            v.requiresBoost=!itemPath&&!battle&&points[start].setting1==1;
+            if(battle&&!itemPath){
+                if(!battleRouteSuccessors(b+enph+8,groups,count,j,v.next,v.nextCount))return false;
+                continue;
+            }
             if(j+1<start+length){v.next[v.nextCount++]=j+1;continue;}
             for(unsigned k=0;k<6;++k){const unsigned next=p[8+k];if(next==255)continue;
                 if(next>=groups)return false;const unsigned point=b[enph+8+next*16];if(point>=count)return false;
@@ -66,12 +110,14 @@ bool EnemyRoute::load(const void* bytes,size_t size,bool itemPath){
         }
     }
     if(std::find(covered.begin(),covered.end(),false)!=covered.end())return false;
-    points_=std::move(points);return true;
+    points_=std::move(points);itemPath_=itemPath;return true;
 }
 unsigned EnemyRoute::successor(unsigned index,unsigned racer) const{
     if(index>=size()||!points_[index].nextCount)return Invalid;
     const auto& p=points_[index];
-    std::array<unsigned,6> allowed{};unsigned count=0;
+    // Killer passes branch 0 to KMP::GetNextITPT (USA805b13f4).
+    if(itemPath_)return p.next[0];
+    std::array<unsigned,12> allowed{};unsigned count=0;
     for(unsigned n=0;n<p.nextCount;++n)if(!points_[p.next[n]].requiresBoost)allowed[count++]=p.next[n];
     return count?allowed[racer%count]:p.next[racer%p.nextCount];
 }
@@ -98,71 +144,81 @@ Vec3 EnemyRoute::target(unsigned segment,unsigned racer,Vec3 pos,float lookahead
     return z;
 }
 
-void RaceGrid::configure(Kinoko::System::RaceConfig& config,unsigned localChoice,unsigned count){
+void RaceGrid::configure(Kinoko::System::RaceConfig& config,unsigned localChoice,unsigned count,const std::array<unsigned,Capacity>* roster){
     constexpr unsigned driverCount=GarageChoices.size()/VehiclesPerDriver;
     static_assert(GarageChoices.size()%VehiclesPerDriver==0&&driverCount>=Capacity);
-    count_=std::clamp(count,1u,Capacity);localChoice%=GarageChoices.size();
+    count_=std::clamp(count,1u,Capacity);localChoice%=GarageChoices.size()+MiiGarageChoices.size();
     auto& scenario=config.raceScenario();scenario.playerCount=count_;
     const unsigned course=unsigned(scenario.course);
     battleArena_=course>=32&&course<42;
     const unsigned localDriver=localChoice/VehiclesPerDriver;
-    for(unsigned i=0;i<Capacity;++i){auto& p=scenario.players[i];
+    const auto teams=offlineVsTeams(scenario.teams,RaceTeam(scenario.humanTeam));
+    for(unsigned i=0;i<Capacity;++i){auto& p=scenario.players[i];p.team=uint8_t(teams[i]);
         if(i>=count_){p.type=Kinoko::System::RaceConfig::Player::Type::None;continue;}
-        // CPUs take each driver's standard kart, or standard bike (garage slot 3)
-        // in the bikes-only 100cc Grand Prix.
-        const unsigned cpuVehicle=config.raceScenario().engineClass==1?3:0;
-        choices_[i]=i?((localDriver+i)%driverCount)*VehiclesPerDriver+cpuVehicle:localChoice;
-        const auto& choice=GarageChoices[choices_[i]];
+        choices_[i]=i?offlineRaceDriver(localDriver,i,driverCount)*VehiclesPerDriver:localChoice;
+        if(i&&scenario.gameMode==Kinoko::System::RaceConfig::Scenario::GameMode::Versus){
+            constexpr unsigned karts[]={0,1,2,6,7,8},bikes[]={3,4,5,9,10,11};
+            const unsigned kind=scenario.cpuVehicles==2?(i&1):scenario.cpuVehicles;
+            // Keep each opponent's machine across the VS set and restarts.
+            choices_[i]+=(kind?bikes:karts)[i%6];
+        }
+        if(i&&roster)choices_[i]=(*roster)[i];
+        const auto& choice=raceGarageChoice(choices_[i]);
         p.character=static_cast<Kinoko::Character>(choice.character);p.vehicle=static_cast<Kinoko::Vehicle>(choice.vehicle);
         p.type=i?Kinoko::System::RaceConfig::Player::Type::CPU:Kinoko::System::RaceConfig::Player::Type::Local;
-        p.driftIsAuto=i!=0;
+        // Retail CPUs drift manually (KPadAI: driftIsAuto 0, so AIControlBase::init picks
+        // the manual kart controller). The caller sets the human's transmission.
+        p.driftIsAuto=false;
     }
 }
 bool RaceGrid::reset(){
     using namespace Kinoko;
     drivers_={};finished_={};laps_={};route_.clear();bulletRoute_.clear();
     auto* config=System::RaceConfig::Instance();if(!config)return false;
-    count_=config->raceScenario().playerCount;
+    count_=config->raceScenario().playerCount;ghosts_=0;
+    for(unsigned i=0;i<count_;++i){const auto& p=config->raceScenario().players[i];
+        if(p.type!=System::RaceConfig::Player::Type::Ghost)continue;
+        ghosts_|=1u<<i;
+        // The ghost file chose its machine (RaceConfig::initGhost): match the garage entry.
+        for(unsigned c=0;c<GarageChoices.size();++c)if(raceGarageChoice(c).character==unsigned(p.character)&&raceGarageChoice(c).vehicle==unsigned(p.vehicle)){choices_[i]=c;break;}
+    }
     auto* kartObjects=Kart::KartObjectManager::Instance();
     for(unsigned i=0;i<count_;++i){
         auto* kart=kartObjects->object(i);
         ranks_[i]=i+1;
-        // Stat speed times the engine-class rate (retail KartMove +0x14).
-        drivers_[i].nativeSpeed=kart->move()->statBaseSpeed();
+        drivers_[i].nativeSpeed=kart->param()->stats().speed;
         drivers_[i].last=native(kart->pos());
     }
     size_t size=0;const void* kmp=System::ResourceManager::Instance()->getFile("course.kmp",&size,System::ArchiveId::Course);
-    bool ok=route_.load(kmp,size);bulletRoute_.load(kmp,size,true);
+    bool ok=route_.load(kmp,size,false,battleArena_);bulletRoute_.load(kmp,size,true);
     size_t paramSize=0;const void* params=System::ResourceManager::Instance()->getFile("kartAISpdParam.bin",&paramSize,System::ArchiveId::Core);
-    // The chosen engine class, Normal CPUs. Difficulty selection is not exposed yet.
-    const unsigned engineClass=std::min<unsigned>(config->raceScenario().engineClass,2);
-    speedParamReady_=readCpuSpeedParam(params,paramSize,unsigned(config->raceScenario().course),engineClass,1,speedParam_);
-    if (battleArena_ && !ok) {
+    const auto& scenario=config->raceScenario();
+    const unsigned engine=std::min(unsigned(scenario.engineClass),2u);
+    engineClass_=engine;difficulty_=cpuModeForRace(scenario.gameMode==System::RaceConfig::Scenario::GameMode::Grand_Prix,engine,scenario.cpuDifficulty);
+    const bool grandPrix=scenario.gameMode==System::RaceConfig::Scenario::GameMode::Grand_Prix;
+    speedParamReady_=readCpuSpeedParam(params,paramSize,unsigned(scenario.course),engine,difficulty_,speedParam_,grandPrix,scenario.mirror);
+    if(battleArena_&&!ok){
         speedParamReady_=false;
-        for(unsigned i=0;i<count_;++i)ranks_[i]=i+1;
-        CpuAi::Setup setup;
-        setup.route=nullptr;
-        setup.count=count_;
-        ai_.reset(setup);
+        CpuAi::Setup setup;setup.route=nullptr;setup.count=count_;ai_.reset(setup);
         return true;
     }
-    // Distance adapter: a permitted native ENPT circuit scales checkpoint lap
-    // completion. Retail uses mean CKPT circuit length; branched-path parity remains pending.
+    // Keep the old fallback driver's ENPT scale separate from CpuAi below.
+    // CpuAi receives the original mean CKPT circuit distance.
     lapDistance_=0;std::vector<bool> visited(route_.size(),false);unsigned point=0;
     while(point<route_.size()&&!visited[point]){visited[point]=true;unsigned next=route_.successor(point,0);lapDistance_+=length(route_.point(next).position-route_.point(point).position);point=next;}
     // AISpeedRace compares against the retail mean-checkpoint distance scale.
     // ENPT paths include long authored branch chords, so using their raw loop
     // length suppresses the catch-up response on several courses.
-    const float routeLength=lapDistance_;
     lapDistance_=std::clamp(lapDistance_,4500.f,9000.f);
     afterStep();
-    // Retail Enemy::AI (cpu_ai.cpp): the chosen engine class, Normal CPUs (cpuMode 1).
-    CpuAi::Setup setup;setup.route=&route_;setup.count=count_;setup.engineClass=engineClass;setup.cpuMode=1;
-    setup.speed=speedParam_;setup.speedReady=speedParamReady_;
+    // Retail Enemy::AI uses the selected class's opening/catch-up tables.
+    CpuAi::Setup setup;setup.route=&route_;setup.count=count_;setup.engineClass=engine;setup.cpuMode=difficulty_;setup.mirror=scenario.mirror;
+    setup.battle=battleArena_;setup.speed=speedParam_;setup.speedReady=speedParamReady_;
     size_t actionSize=0;const void* actions=System::ResourceManager::Instance()->getFile("kartAIActionParam.bin",&actionSize,System::ArchiveId::Core);
     setup.actionsReady=readCpuActionParam(actions,actionSize,setup.cpuMode,setup.actions);
     if(!setup.actionsReady)for(auto& a:setup.actions)a={50,10,70,70,80,50,0,0};
-    setup.courseLength=std::max(routeLength,1000.f);setup.humanMask=1;
+    const auto* checkpoints=System::CourseMap::Instance()->checkPoint();
+    setup.courseLength=checkpoints?checkpoints->calcTotalDistance():0.f;setup.humanMask=1;
     setup.seed=0x9e3779b9u^(unsigned(config->raceScenario().course)*2654435761u);
     ai_.reset(setup);
     return ok;
@@ -176,11 +232,17 @@ void RaceGrid::beforeStep(uint16_t bulletPlayers){
     using namespace Kinoko;
     auto* manager=System::RaceManager::Instance();auto* objects=Kart::KartObjectManager::Instance();
     if(!manager||!objects)return;
+    if(battleArena_&&manager->isStageReached(System::RaceManager::Stage::FinishGlobal)){
+        for(unsigned i=0;i<count_;++i)System::KPadDirector::Instance()->hostController(i)->setInputsRawStick(0,7,7,System::Trick::None);
+        return;
+    }
     const bool racing=manager->isStageReached(System::RaceManager::Stage::Race);
     if (battleArena_ && !route_.size()) {
+        if(!racing)return;
         auto* local=objects->object(0);
         const Vec3 target=native(local->pos());
         for(unsigned i=1;i<count_;++i){
+            if((remoteMask>>i)&1)continue;
             auto* kart=objects->object(i);
             auto* pad=System::KPadDirector::Instance()->hostController(i);
             const Vec3 pos=native(kart->pos());
@@ -197,7 +259,7 @@ void RaceGrid::beforeStep(uint16_t bulletPlayers){
     for(unsigned j=1;j<count_;++j)leaderCompletion=std::max(leaderCompletion,manager->player(j).raceCompletion());
     // Retail Enemy::AI drives every CPU outside a Bullet (and player zero for QA).
     uint32_t aiMask=0;
-    for(unsigned i=0;i<count_;++i)if(!(bulletPlayers&(1u<<i))&&(i||driveLocal))aiMask|=1u<<i;
+    for(unsigned i=0;i<count_;++i)if(!(bulletPlayers&(1u<<i))&&(i||driveLocal)&&!ghost(i)&&!((remoteMask>>i)&1))aiMask|=1u<<i;
     if(ai_.ready()){
         // CPUs run the retail stuck handler inside CpuAi; the QA autopilot keeps
         // the adapted recovery below.
@@ -205,14 +267,24 @@ void RaceGrid::beforeStep(uint16_t bulletPlayers){
         ai_.step(aiMask,ranks_,laps_,finished_,3);
     }
     for(unsigned i=0;i<count_;++i){
+        if(ghost(i)||((remoteMask>>i)&1))continue;
         const bool bullet=(bulletPlayers&(1u<<i))!=0;
         auto& d=drivers_[i];
-        if(i==0&&!bullet&&!driveLocal){if(d.bullet)objects->object(i)->move()->setKartSpeedLimit();d.bullet=false;continue;}
+        auto* kart=objects->object(i);
+        auto releaseBulletGravity=[&]{
+            // Respawn and cannon own this flag once their controllers take over.
+            if(d.bulletGravity.noGravity&&kart->status().offBit(Kart::eStatus::InRespawn,Kart::eStatus::InCannon))
+                kart->dynamics()->setNoGravity(false);
+            d.bulletGravity.reset();kart->move()->setBulletRouteFlight(false,EGG::Vector3f::ey);kart->move()->setBulletGroundContact(false);
+        };
+        if(d.bullet&&!bullet)releaseBulletGravity();
+        if(i==0&&!bullet&&!driveLocal){if(d.bullet)kart->move()->setKartSpeedLimit();d.bullet=false;kart->move()->setCpuSteer(false,0,0);continue;}
         auto* pad=System::KPadDirector::Instance()->hostController(i);
         const auto& route=bullet?bulletRoute_:route_;
-        if(!route.size()){pad->setInputsRawStick(0,7,7,System::Trick::None);continue;}
+        if(!route.size()){releaseBulletGravity();pad->setInputsRawStick(0,7,7,System::Trick::None);continue;}
         unsigned& segment=bullet?d.bulletSegment:d.segment;
-        auto* kart=objects->object(i);const Vec3 pos=native(kart->pos()),forward=native(kart->bodyFront());
+        const bool supported=bullet&&supportBullet(kart);
+        const Vec3 pos=native(kart->pos()),forward=native(kart->bodyFront());
         bool respawning=kart->status().onBit(Kart::eStatus::BeforeRespawn,Kart::eStatus::InRespawn);
         // A human may drive far beyond the last segment between Bullet uses.
         // Bullet follows retail ITPT/ITPH; ordinary CPUs follow ENPT/ENPH.
@@ -220,7 +292,7 @@ void RaceGrid::beforeStep(uint16_t bulletPlayers){
         if(segment==EnemyRoute::Invalid||d.respawning!=respawning||length(pos-d.last)>2000.f||bullet!=d.bullet)segment=route.nearest(pos,forward,i);
         if(bullet!=d.bullet){
             d.stuck=d.reverse=d.recoveries=0;
-            if(bullet){d.bulletTurn=.03f;kart->move()->clearDrift();}
+            if(bullet){d.bulletTurn=.03f;d.bulletGravity.reset();kart->move()->clearDrift();}
             else kart->move()->setKartSpeedLimit();
         }
         if(bullet)kart->move()->setBulletSpeedLimit();
@@ -238,7 +310,7 @@ void RaceGrid::beforeStep(uint16_t bulletPlayers){
             const auto& command=ai_.command(i);
             uint16_t buttons=command.buttons;float aiStick=command.stick;
             float speed=std::fabs(kart->move()->speed());
-            if(racing&&!respawning&&i==0){
+            if(racing&&!respawning&&i==0&&!finished_[0]){
                 // QA autopilot only: adapted reverse-out recovery.
                 if(speed<3.f){if(++d.stuck>150){d.reverse=70;d.stuck=0;++d.recoveries;}}else d.stuck=0;
                 if(d.reverse){--d.reverse;buttons=2;aiStick=0;}
@@ -248,14 +320,17 @@ void RaceGrid::beforeStep(uint16_t bulletPlayers){
             // Trick input from the retail AITrickHandler (CPU) / AIEngine command.
             const auto trick=racing&&!d.reverse?System::Trick(std::min<uint8_t>(command.trick,4)):System::Trick::None;
             const int raw=std::clamp(7+int(std::lround(aiStick*7.f)),0,14);
-            pad->setInputsRawStick(buttons,unsigned(raw),7,trick);
+            // raw is clamped to 0..14 above.
+            if(fastPad)pad->setInputsRawStickUnchecked(buttons,uint8_t(raw),7,trick);
+            else pad->setInputsRawStick(buttons,unsigned(raw),7,trick);
+            kart->move()->setCpuSteer(true,command.animationStick,command.lean);
             continue;
         }
         if(i&&racing&&!bullet&&speedParamReady_){
             const float gap=std::max(0.f,(leaderCompletion-manager->player(i).raceCompletion())*lapDistance_);
             // Stable target ranks adapt the source rank-manager interface. Its
             // randomized top/middle/bottom group state machine is not yet ported.
-            const float policySpeed=d.speedPolicy.step(speedParam_,ranks_[i],ranks_[i],gap,laps_[i]);
+            const float policySpeed=d.speedPolicy.step(speedParam_,ranks_[i],ranks_[i],gap,laps_[i],engineClass_,difficulty_);
             d.desiredSpeed=cpuBaseSpeed(d.nativeSpeed,policySpeed);
             kart->move()->setCpuBaseSpeed(d.desiredSpeed);
         }
@@ -264,14 +339,39 @@ void RaceGrid::beforeStep(uint16_t bulletPlayers){
         const bool descentBehind=routeB.y<routeA.y&&
             (horizontalProjection(pos,routeA,routeB)-projection(pos,routeA,routeB))*length(routeB-routeA)>lookahead;
         const bool horizontalRecovery=!bullet&&(d.routeTicks>360||descentBehind);
+        if(bullet){
+            // The current retail ITPT is the next target of our incoming segment.
+            // UpdateGravity consumes it before this tick advances the route.
+            const unsigned current=route.successor(segment,i);
+            // USA805b2b10..58: tube spans previous/current ITPT, not current/next.
+            const auto& a=route.point(current);const auto& b=route.point(segment);
+            bool inside=false;
+            if(a.setting1!=1&&a.setting1!=2&&!d.bulletGravity.latched){
+                const Vec3 normal=bulletRouteNormal(a.position,b.position);
+                inside=bulletInsideRoute(pos,a.position,b.position,a.width,b.width,normal,a.setting1!=3,0.f);
+            }
+            bool noGravity=d.bulletGravity.step(a.setting1,inside,respawning);
+            // Retail flight latch survives ordinary road contact (805b2434).
+            // Ground support only owns this integration step; clearing the
+            // route latch here loses flight across consecutive short gaps.
+            if(supported)noGravity=false;
+            // Retail Update skips physics writes during the cannon-owned phase.
+            if(kart->status().offBit(Kart::eStatus::InCannon,Kart::eStatus::InRespawn)){
+                kart->dynamics()->setNoGravity(noGravity);
+                if(noGravity)kart->dynamics()->setExtVel(EGG::Vector3f::zero);
+            }
+            d.bulletGravity.observeWall(kart->status().onBit(Kart::eStatus::WallCollision,Kart::eStatus::Wall3Collision),
+                kart->collisionData().wallNrm.y);
+        }
         for(unsigned guard=0;guard<8;++guard){unsigned next=route.successor(segment,i);const Vec3 a=route.point(segment).position,b=route.point(next).position;
             if(bullet){
-                // Retail a5b08 advances after crossing the horizontal plane
-                // through the current ITPT point, along its incoming segment.
-                Vec3 delta=b-a;delta.y=0;
-                if(dot(pos-b,delta)<=0)break;
+                // USA805b1284: crossing the incoming horizontal plane OR
+                // entering clamp(ITPT.width * 50, 700, 1000) advances one point.
+                // Omitting the radius made sharp corners chase a point behind
+                // the kart and oscillate instead of anticipating the next leg.
+                if(!bulletAdvancePoint(pos,a,b,route.point(next).width))break;
             }else if((horizontalRecovery?horizontalProjection(pos,a,b):projection(pos,a,b))<1.f&&length(pos-b)>180.f)break;
-            segment=next;d.routeTicks=0;
+            segment=next;d.routeTicks=0;if(bullet)break;
         }
         Vec3 target=bullet?route.point(route.successor(segment,i)).position:route.target(segment,i,pos,lookahead,horizontalRecovery);
         float steer=steeringTo(forward,target-pos);uint16_t buttons=0;
@@ -285,19 +385,36 @@ void RaceGrid::beforeStep(uint16_t bulletPlayers){
         }
         if(racing&&!respawning&&bullet){
             // Retail target selection and adaptive rotation rate (a5400).
-            // This ground-plane integration retains Kinoko floor/jump physics;
-            // the separate retail free-flight/recovery controller is pending.
+            // Existing steering is retained; the route-gated gravity/recovery
+            // controller above owns only gravity and external collision velocity.
             buttons=1;d.reverse=d.recoveries=0;
             if(kart->status().offBit(Kart::eStatus::InCannon,Kart::eStatus::InAction)){
-                const Vec3 up=normalized(native(kart->move()->smoothedUp()));
-                const Vec3 heading=normalized(tangent(native(kart->move()->dir()),up),forward);
-                const Vec3 desired=normalized(tangent(target-pos,up),heading);
-                const float angle=std::atan2(dot(cross(heading,desired),up),dot(heading,desired));
+                // USA805b1434..1758: aim the complete quaternion at the ITPT,
+                // not only yaw in the last road plane. Flight targets add100Y
+                // (805b1eec); only an actual wall contact suppresses targetY.
+                auto rotation=kart->dynamics()->mainRot();
+                rotation.normalise();
+                const auto heading=rotation.rotateVector(EGG::Vector3f::ez);
+                Vec3 offset=target-pos;
+                if(d.bulletGravity.noGravity)offset.y+=100.f;
+                if(kart->status().onBit(Kart::eStatus::WallCollision,Kart::eStatus::Wall3Collision))offset.y=0;
+                const Vec3 desired=normalized(offset,native(heading));
+                Vec3 h=native(heading),aim=desired;h.y=aim.y=0;
+                h=normalized(h,{0,0,1});aim=normalized(aim,h);
+                const float angle=std::atan2(dot(cross(h,aim),{0,1,0}),dot(h,aim));
                 d.bulletTurn=bulletTurnRate(d.bulletTurn,angle);
-                const float turn=angle*d.bulletTurn;
-                EGG::Quatf correction(std::cos(turn*.5f),up.x*std::sin(turn*.5f),up.y*std::sin(turn*.5f),up.z*std::sin(turn*.5f));
-                const EGG::Vector3f direction=correction.rotateVector(kart->move()->dir());
-                kart->setRot(correction*kart->dynamics()->mainRot());
+                EGG::Quatf correction;correction.makeVectorRotation(heading,{desired.x,desired.y,desired.z});
+                rotation=rotation.slerpTo(correction*rotation,d.bulletTurn);
+                rotation.normalise();
+                const auto direction=rotation.rotateVector(EGG::Vector3f::ez);
+                // Retail UpdateUps derives up from the route target and the
+                // current right axis, rather than adopting a landing lip normal.
+                auto right=rotation.rotateVector(EGG::Vector3f::ex);right.y=0;
+                EGG::Vector3f routeUp=EGG::Vector3f(offset.x,offset.y,offset.z).cross(right);
+                if(routeUp.y<0)routeUp=-routeUp;
+                if(routeUp.squaredLength()>0.0000001f)routeUp.normalise();else routeUp=EGG::Vector3f::ey;
+                kart->move()->setBulletRouteFlight(d.bulletGravity.noGravity,routeUp);
+                kart->setRot(rotation);
                 kart->move()->setDir(direction);kart->move()->setVel1Dir(direction);
                 // Steering is supplied above: no manual drift/hop state or
                 // stale human stick is inherited by the transformed driver.
@@ -344,17 +461,32 @@ uint16_t RaceGrid::bulletNoEndPlayers() const{
 }
 void RaceGrid::afterStep(){
     auto* manager=Kinoko::System::RaceManager::Instance();if(!manager)return;
+    auto* objects=Kinoko::Kart::KartObjectManager::Instance();
+    for(unsigned i=0;i<count_;++i)if(drivers_[i].bullet)supportBullet(objects->object(i));
     forwardBumps();
+    if(!battleArena_){
     std::array<unsigned,Capacity> order{};for(unsigned i=0;i<count_;++i)order[i]=i;
     std::sort(order.begin(),order.begin()+count_,[&](unsigned a,unsigned b){
         const auto& x=manager->player(a);const auto& y=manager->player(b);
+        if(ghost(a)!=ghost(b))return ghost(b);
+        if(netFinish_){
+            // Online: the order every console's own report gives.
+            if(bool(netKeys_[a])!=bool(netKeys_[b]))return netKeys_[a]!=0;
+            if(netKeys_[a]!=netKeys_[b])return netKeys_[a]<netKeys_[b];
+            if(netKeys_[a])return netSlots_[a]<netSlots_[b];
+            if(x.raceCompletion()!=y.raceCompletion())return x.raceCompletion()>y.raceCompletion();
+            return netSlots_[a]<netSlots_[b];
+        }
         if(x.finished()!=y.finished())return x.finished();
         if(x.finished())return x.finishOrder()<y.finishOrder();
         if(x.raceCompletion()!=y.raceCompletion())return x.raceCompletion()>y.raceCompletion();
         return a<b;
     });
     for(unsigned rank=0;rank<count_;++rank)ranks_[order[rank]]=rank+1;
-    for(unsigned i=0;i<count_;++i){const auto& p=manager->player(i);finished_[i]=p.finished();laps_[i]=unsigned(std::clamp<int>(p.currentLap(),1,3));}
+    } // Battle receives the mode's prior-position/score ranks after scoring.
+    for(unsigned i=0;i<count_;++i){const auto& p=manager->player(i);finished_[i]=netFinish_?netKeys_[i]!=0:p.finished();laps_[i]=std::max(laps_[i],unsigned(std::clamp<int>(p.currentLap(),1,3)));}
+    // Raceinfo maxLap (PR #76), not currentLap: CtrlRaceLap, JugemSwitchLap and the AI
+    // read it, so backing over the line never lowers the lap shown.
 }
 void RaceGrid::forwardBumps(){
     using namespace Kinoko;

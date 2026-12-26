@@ -1,9 +1,13 @@
+#include <mkw/bounded_stable_sort.hpp>
+#include <mkw/mii_voice.hpp>
+#include <mkw/led_audio_cues.hpp>
 // Race actors' sounds on the audio thread. Addresses are USA StaticR
 // (docs/AUDIO_SOURCE.md "Karts"); the per-kart state mirrors Audio::KartActor,
 // Audio::EngineMgr and the sound side of Effects::Player field by field.
 #include <mkw/race_audio.hpp>
 #include <mkw/kart_wall_contact.hpp>
 #include <new>
+#include <memory>
 #include <mkw/race_voice_tables.hpp>
 #include <algorithm>
 #include <cmath>
@@ -100,7 +104,7 @@ inline bool bit(const u32* w, int n) { return (w[n >> 5] >> (n & 31)) & 1; }
 enum Status {
  Accelerate = 0, Brake = 1, DriftInput = 2, BeforeRespawn = 4, GroundStart = 9, AnyWheelCollision = 11, DriftAuto = 28,
  Wheelie = 29, InAction = 32, TriggerRespawn = 33, InCannon = 36, ChargingSSMT = 57, Star = 63, Shocked = 71, InRespawn = 77,
- Mega = 79, Crushed = 80, Bullet = 91,
+ Mega = 79, Crushed = 80, Bullet = 91, Boosting = 20, RampBoosting = 31, WheelieBumped = 66,
 };
 f32 length(Vec3f v) { return std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z); }
 
@@ -215,22 +219,26 @@ struct KartAudio {
  bool muted = false;            // LinkedRaceActor+0x1d (KartActor+0xb1): toggled off, far from the listener
  Actor3D actor; bool placed = false;
  EngineMgr engine;
- Slot limited[4], engineSlot, driftSlot, mtSlot, roadSlot;   // +0x80..0x8c, +0xbc, +0xc0, +0xc4, +0xc8
+ Slot limited[4], engineSlot, driftSlot, mtSlot, roadSlot, goalSlot;   // +0x80..0x8c, +0xbc, +0xc0, +0xc4, +0xc8
  // KartActor fields.
  int roadType = 0, roadVariant = 0;   // +0xf0, +0xf2 (UpdateKCLValues)
  int roadState = 0;                   // +0xf8: 1 shallow water, 2-3 no road sound (SetRoadState)
  bool onGround = false, ssmtRoad = false, bullet = false, killerOffPending = false;   // +0xe8, +0xb4, +0xd8, +0xd9
  u8 driftState = 0;                   // +0xe9
  s16 plankDistance = 0; u8 plankAlt = 0;   // +0xd6, +0xd5
+ s8 objectFrames = 0; // KartActor+0xd2, original >30 frame collision sound gate.
  s8 bumpFrames = 0; u8 hornCount = 0;      // +0xd3 (capped 126), +0xd4
  u16 jumpPadTimer = 0, jumpPadCount = 0;   // +0xcc, +0xce
+ bool goalPlayed = false;           // local finish cue, acknowledged by the audio thread
  bool wasBullet = false;              // Bullet Bill status last frame (Kart::Killer on/off)
  // Effects::Player fields.
  bool fxBeforeRespawn = false;        // +0x96
  int thunderA = 690, thunderB = 540;  // +0x4c, +0x50: the shock effect counters (Effects::Player::Reset)
  f32 fxSpeed = 0;                     // +0x6e8: |velocity|
  s8 wallFrames = 0, bushFrames = 0, bumpFxFrames = 0;   // +0x7b4, +0x7b7, +0x7b8 (capped 100)
- template <class F> void eachSlot(F f) { for (auto& s : limited) f(s); f(engineSlot); f(driftSlot); f(mtSlot); f(roadSlot); }
+ int rbwTimer = -1; f32 rbwY = 0;     // +0x64, +0x70: frames since a Rainbow fall (-1 none), its height
+ s16 windFrames = 200;                // +0x998: frames since the wheelie wind was driven
+ template <class F> void eachSlot(F f) { for (auto& s : limited) f(s); f(engineSlot); f(driftSlot); f(mtSlot); f(roadSlot); f(goalSlot); }
 };
 
 // ---- Audio::CharacterActor (ctor 8085f4f8, Update 8085fbd0) ----
@@ -289,7 +297,7 @@ struct PitchTrack {
 };
 struct VoiceAudio {
  bool enabled = false, local = false;   // +0x6ff, +0x6fa
- u8 character = 0;                      // +0x9c
+ u8 character = 0, miiVoice = 0;                      // +0x9c
  Actor3D actor; bool placed = false;
  Picker picker[29];                     // +0x150
  Slot main, echo;                       // +0xf8, +0x104
@@ -304,7 +312,8 @@ struct VoiceAudio {
  int slipFrames = 0; bool inSlip = false;   // +0x6d8, +0x6f8
  int overtakeCooldown = 0;              // +0x6dc
  int finishFrames = 0; bool finishDone = false;   // +0x6d4, +0x6f9
- bool echoNext = false, fellInWater = false, wasWheelie = false; // +0x6fe, +0x700
+ Handle finishHandle{};s32 finishSoundId=-1;
+ bool echoNext = false, fellInWater = false, wasWheelie = false;      // +0x6fe, +0x700
  u32 actionCount = 0; u16 airtime = 0, airtimeBefore = 0;   // action and driver-airtime trackers
  bool wasStar = false, wasMega = false, wasSlipBoost = false;
  Rng rng;
@@ -339,6 +348,7 @@ struct ObjActorAudio { Actor3D actor; bool placed = false; Slot limited[4]; };
 // course object (ObjFlow sound mode 1 / 3): four limited slots, and for the
 // animated actors RaceAnimActor's StartSound handle (+0xf8).
 struct ObjAudio {
+ bool localFeedback=false; // only the local pickup receives the NDSP feedback boost
  Actor3D actor; bool placed = false, live = false;
  bool muted = false;    // LinkedRaceActor +0x1d (+0xb1): toggled off
  bool freeze = false;   // +0xb0: the position is not followed
@@ -435,14 +445,21 @@ struct RaceAudioLayer::Impl {
  std::array<AmbienceAudio, 3> ambiences{};   // RaceAmbienceMgr +0x1c
  Slot oneShot;                               // RaceAmbienceMgr +0x178 (fn_1_1ED62C)
  ObjActorAudio lakitu;                       // Lakitu::Player +0x214
+ std::unique_ptr<std::array<ObjAudio,120>> balloons; // only Balloon Battle owns these actors
  std::array<ObjAudio, 128> objects{};        // course objects by registry slot
- std::array<ObjAudio, 4> boxActors{};        // item boxes just broken
- u8 nextBoxActor = 0;
+ // A real box owns its actor; a fifth pickup must not cut the first box's
+ // unfinished break sound. Allocate transient actors only while needed,
+ // bounded by the hardware voice budget, and reuse detached actors first.
+ std::vector<ObjAudio> boxActors;
+ std::vector<ObjAudio> coinActors; // CoinUnit owns its ObjectActor, not the collecting KartActor.
  std::array<CloudAudio, 12> clouds{};
  std::array<GessoAudio, 12> gesso{};
  bool itemToggleOdd = false;
  RaceAudioFrame frame{};
  bool toggleOdd = false;
+ // Cannon type3 (USA806bb4c8): shared pitch steps, reset after80 quiet ticks.
+ u8 starRingCombo = 0, starRingCooldown = 0;
+ bool starRingLocalPlayed = false;
 
  // nw4r Sound3DActor::SetPosition: velocity is the change since the last frame.
  static void place(Actor3D& a, bool& placed, Vec3f p) {
@@ -509,6 +526,16 @@ struct RaceAudioLayer::Impl {
   for (int i = 0; i < n; ++i) if (!e.attached(slots[i].h)) return &slots[i];
   return replaceable(e, slots, n, id);
  }
+ static u32 localLedCue(u32 id){
+  using namespace sid;
+  switch(id){
+  case Dash:case DashJ:case LDashJ:case GondolaDashJ:case KinokoJump:return ledAudio::Boost;
+  case StarState:return ledAudio::Star;
+  case BigKinokoUse:case MegaState:return ledAudio::Mega;
+  case KillerOn:case KillerFly:return ledAudio::Bullet;
+  default:return 0;
+  }
+ }
  Slot* freeLimited(Engine& e, KartAudio& k, u32 id) { return freeIn(e, k.limited, 4, id); }
  // KartActor::HoldSoundLimited (8070169c) over the four shared slots.
  Slot* holdLimited(Engine& e, KartAudio& k, u32 id) {
@@ -518,7 +545,7 @@ struct RaceAudioLayer::Impl {
   if (!slot) return nullptr;
   slot->history = {};
   Ambient a = ambientFor(e, id, k.actor, &slot->history);
-  if (e.holdSound(slot->h, id, nullptr, &a)) note(id);
+  if (e.holdSound(slot->h, id, nullptr, &a)) {note(id);if(k.local)e.markLedCue(slot->h,localLedCue(id));}
   return slot;
  }
  // KartActor::StartSoundLimited (80701934).
@@ -546,6 +573,7 @@ struct RaceAudioLayer::Impl {
   slot->history = {};
   Ambient a = ambientFor(e, id, k.actor, &slot->history);
   if (!e.startSound(slot->h, id, nullptr, &a)) return nullptr;
+  if(k.local)e.markLedCue(slot->h,localLedCue(id));
   note(id);
   if (id == RbwStarRing) e.setSeqVariable(slot->h, 0, s16(int(2.0f * param)));
   else if (id == MiniJump && bit(frame.kart[&k - karts.data()].status, Shocked)) { e.setPitch(slot->h, 2.0f); e.setVolume(slot->h, 0.8f); }
@@ -616,7 +644,7 @@ struct RaceAudioLayer::Impl {
  }
  // KartActor::PlayMTSounds (80702a20): drift slip on the surface, MT sparks.
  void playMT(Engine& e, KartAudio& k, const RaceAudioKart& in) {
-  if (in.finished || !k.onGround) return;
+  if (!k.onGround) return;
   if (bit(in.status, DriftAuto)) k.driftState = 1;
   if (k.driftState && owner) owner->driftFrames.fetch_add(1, std::memory_order_relaxed);
   if (!(in.moveFlags & 4)) {
@@ -650,7 +678,7 @@ struct RaceAudioLayer::Impl {
  // the dash only once it has played 48 sequence ticks.
  void playDash(Engine& e, KartAudio& k, u32 id) {
   if (Slot* s = limitedWith(e, k, id)) {
-   if (e.seqTick(s->h) <= 0x30) return;
+   if (e.seqTick(s->h) <= 0x30) {if(k.local)e.markLedCue(s->h,ledAudio::Boost);return;}
    e.stop(s->h, 0);
   }
   startLimited(e, k, id);
@@ -694,14 +722,37 @@ struct RaceAudioLayer::Impl {
   KartAudio& k = karts[index];
   const RaceAudioKart& in = frame.kart[index];
   const u32 c = in.cues;
+  // CreatePochaEffect (806a785c..788c): the water impact belongs to
+  // KartActor, separately from the driver's delayed fall/respawn voice.
+  if (c & cue::WaterSplash) { startLimited(e, k, 0x1a1); voices[index].fellInWater = true; }
+  if (c & cue::LavaSplash) startLimited(e, k, 0x1a2);
+  // Effects::Player 0x806AB6B0: a Rainbow fall boundary starts the fall timer, once per fall.
+  if (in.rainbowFall && k.rbwTimer == -1) { k.rbwTimer = 0; k.rbwY = in.position.y; }
+  if ((c & cue::CoinGet) && !k.muted) coinSound(e, in.position, 0x1f1, in.local);
+  if (in.coinArrival && in.local) coinSound(e, in.position, 0x1f2, true);
   if (c & cue::Boost) playDash(e, k, sid::Dash);
   if (c & cue::BoostRamp) playDash(e, k, sid::DashJ);
   if (c & (cue::JumpPad | cue::JumpPadMushroom)) playJumpPad(e, k, c & cue::JumpPadMushroom);
-  if (!in.finished && (c & cue::Hop)) startLimited(e, k, sid::MiniJump);
-  if ((c & cue::Cannon) && k.local) startLimited(e, k, frame.course == 0xd ? sid::RbwStarRingMove : sid::CannonMove);
+  if (c & cue::Hop) startLimited(e, k, sid::MiniJump);
+  if ((c & cue::Cannon) && k.local) {
+   if (frame.course == 0xd) {
+    if (startLimited(e, k, sid::RbwStarRing, starRingCombo)) starRingLocalPlayed = true;
+    starRingCombo = std::min<unsigned>(starRingCombo + 1, 3);
+    starRingCooldown = 80;
+   }
+   startLimited(e, k, frame.course == 0xd ? sid::RbwStarRingMove : sid::CannonMove);
+  }
   if (c & cue::BushWall) startLimited(e, k, sid::ColShigemi);
   if (c & cue::Horn) playHorn(e, k, in);
   if (c & cue::StartFail) { startLimited(e, k, 0x1a8); startLimited(e, k, 0x1a9); }   // fn_1_78EB8: SPIN, START_FAIL
+  // USA80703164/80703300: powered course-object contacts use the same
+  // original STAR_HIT cue, but their own31-frame gate (not racer damage).
+  k.objectFrames = s8(std::min(int(k.objectFrames) + 1, 100));
+  if (in.powerObjectContact && k.objectFrames > 30 &&
+      ((in.powerObjectContact & 1) || length(in.velocity) > 30.f)) {
+   startLimited(e, k, 0x110);
+   k.objectFrames = 0;
+  }
   if (c & cue::StarHit) startNewLimited(e, k, 0x110);   // CheckKartCollision 8056b0b8: SE_ITM_STAR_HIT
   // The driver model starts its trick animation (fn_1_18BE08 0x80697D34, local kart).
   if (c & cue::JumpAction) startLimited(e, k, sid::JumpAction);
@@ -756,7 +807,7 @@ struct RaceAudioLayer::Impl {
   k.wallFrames = s8(std::min(k.wallFrames + 1, 100));
   k.bushFrames = s8(std::min(k.bushFrames + 1, 100));
   k.bumpFxFrames = s8(std::min(k.bumpFxFrames + 1, 100));
-  if (!k.fxBeforeRespawn && wallHit(in) && k.fxSpeed > 30.0f && k.wallFrames > 30) {
+  if (wallImpactReady(k.fxBeforeRespawn, wallHit(in), k.fxSpeed, k.wallFrames)) {
    voiceRequest(e, index, 0x11);  // Kart::Link::PlayCharacterSound, then the wall
    playWall(e, k, in);
    k.wallFrames = 0;
@@ -775,6 +826,26 @@ struct RaceAudioLayer::Impl {
   k.thunderA = std::min(k.thunderA + 1, 690);
   if (shocked && !atB && k.thunderA == 690 && k.thunderB >= index + 71 && k.thunderB < 540) holdLimited(e, k, sid::ThndrState);
   k.thunderB = std::min(k.thunderB + 1, 540);
+  // fn_1_183AE0 (PAL 0x806944C4): a Rainbow fall's timer runs to 36; fn_1_18E4F8
+  // (0x8069E8AC): 35 frames on and 700 below where it fell, SE_CN_RBW_FALL. The
+  // respawn (0x806B2964) clears it; the kart is back on the road by then.
+  if (!k.fxBeforeRespawn) k.rbwTimer = -1;
+  if (k.rbwTimer != -1 && k.rbwTimer <= 35) ++k.rbwTimer;
+  if (k.rbwTimer >= 35 && in.position.y < k.rbwY - 700.0f) startNewLimited(e, k, 0x2f8);
+  // The wheelie's wind (Effects::Player 0x80695BA8 -> fn_1_18A98C 0x8069AD40): only a local
+  // racer, not before a respawn, while wheeling on a vehicle that can, without a boost,
+  // ramp boost, wheelie bump or cannon. fn_1_195A80 holds SE_VCL_SLASH_WIND. After the
+  // last such frame a 10-frame fade holds it for nine more.
+  if (k.local && !k.fxBeforeRespawn) {
+   const u32* w = in.status;
+   const s16 c = k.windFrames;
+   bool hold = c >= 1 && c < 10;
+   k.windFrames = s16(c + 1 > 200 ? 100 : c + 1);
+   if (bit(w, Wheelie) && in.canWheelie && !bit(w, Boosting) && !bit(w, RampBoosting) && !bit(w, WheelieBumped) && !bit(w, InCannon)) {
+    hold = true; k.windFrames = 0;
+   }
+   if (hold) holdLimited(e, k, sid::SlashWind);
+  }
  }
 
  // KartActor::Update (80700d2c).
@@ -782,6 +853,20 @@ struct RaceAudioLayer::Impl {
   KartAudio& k = karts[index];
   const RaceAudioKart& in = frame.kart[index];
   place(k.actor, k.placed, in.position);
+  // KartActor::UpdateLapSounds: the finish cue belongs to the kart actor.
+  // The finished state survives a full game/audio queue; a one-shot Start
+  // command does not. Retry a refused start without replaying a successful one.
+  if(in.local && in.finished && !k.goalPlayed){
+   // The finish cue must survive item/landing requests during the finish
+   // camera; those may replace any of the four general kart sound slots.
+   const u32 id=frame.mode==3 ? sid::RcBattleFinish : sid::RcGoal;
+   auto& slot=k.goalSlot;
+   if(e.started(slot.h))k.goalPlayed=true;
+   else if(!e.attached(slot.h)){
+    const Ambient a=ambientFor(e,id,k.actor,&slot.history);
+    if(e.startSound(slot.h,id,nullptr,&a))note(id);
+   }
+  }
   const u32* w = in.status;
   // Respawning: KartActor::Reset clears the actor velocity (no Doppler jump).
   if (bit(w, BeforeRespawn) || bit(w, TriggerRespawn) || bit(w, InRespawn)) k.actor.velocity = {};
@@ -790,14 +875,14 @@ struct RaceAudioLayer::Impl {
    for (u32 id = sid::Dash; id <= sid::LDashJ; ++id) if (Slot* s = limitedWith(e, k, id)) e.stop(s->h, 10);
   updateKcl(k, in);
   k.onGround = bit(w, AnyWheelCollision);
-  k.driftState = in.finished ? 0 : in.driftState;
+  k.driftState = in.driftState;
   k.bumpFrames = s8(std::min(k.bumpFrames + 1, 0x7e));
   k.bullet = bit(w, Bullet);
   if (k.bullet) holdLimited(e, k, sid::KillerFly);
   if (k.killerOffPending && !limitedWith(e, k, sid::KillerOff)) { k.killerOffPending = false; k.actor.userParam &= ~0x400u; }
   if (k.muted || k.bullet) return;
   k.ssmtRoad = false;
-  if (!in.finished && k.onGround && bit(w, ChargingSSMT)) {
+  if (k.onGround && bit(w, ChargingSSMT)) {
    k.ssmtRoad = true;
    u32 id = driftSound(k);
    if (id == sid::SlipBoard) id = sid::SlipSand;
@@ -827,7 +912,11 @@ struct RaceAudioLayer::Impl {
   k.eachSlot([&](Slot& s) {
    if (!e.attached(s.h)) return;
    e.setVolume(s.h, 0.8f * s.lastAmbientVolume);
-   e.setPlayerPriority(s.h, std::max(0, int(0.8 * double(e.playerPriority(s.h) + s.lastAmbientPriority))));
+   // 8070550c reads SoundArchive::ReadSoundInfo on every update. Starting
+   // from the previously reduced priority compounds .8 each tick and makes
+   // ongoing CPU sounds disposable within a few frames in a crowded arena.
+   const auto* info=e.archive()?e.archive()->sound(e.soundId(s.h)):nullptr;
+   if(info)e.setPlayerPriority(s.h,std::max(0,int(0.8*double(info->playerPriority+s.lastAmbientPriority))));
   });
   if (frame.raceState != 4 && frame.raceState != 6) return;
   const u32* w = in.status;
@@ -848,7 +937,7 @@ struct RaceAudioLayer::Impl {
    const auto& p = frame.kart[i].position;
    order[n++] = {std::fabs(listener.position.z - p.z) + std::fabs(listener.position.x - p.x) + std::fabs(listener.position.y - p.y), i};
   }
-  std::stable_sort(order.begin(), order.begin() + n, [](const Near& a, const Near& b) { return a.d < b.d; });
+  mkw::boundedStableSort(order, n, [](const Near& a, const Near& b) { return a.d < b.d; });
   for (int j = 0; j < n; ++j) {
    KartAudio& k = karts[order[j].i];
    const bool muted = j >= KartsActive;
@@ -864,13 +953,13 @@ struct RaceAudioLayer::Impl {
   VoiceAudio& v = voices[i];
   const RaceAudioKart& in = frame.kart[i];
   v = VoiceAudio{};
-  v.character = in.character; v.local = in.local;
-  v.enabled = in.character < 24;              // Mii voices are not used by this port
+  v.character = in.character; v.local = in.local;v.miiVoice=in.miiVoice;
+  v.enabled = in.character < 42;
   v.finishDone = !v.local;
   v.actor.userParam = 0x11u | (v.local ? 0x200u : 0u);
   v.rng.x ^= 0x85ebca6bu * u32(i + 1);
   if (v.enabled)
-   for (int t = 0; t < 29; ++t) { const auto& r = voice::Range[v.character][v.local ? 0 : 1][t]; v.picker[t].set(r[0], r[1]); }
+   for (int t = 0; t < 29; ++t) { v.picker[t].set(raceVoiceRange(v.character,v.local,t,0,v.miiVoice),raceVoiceRange(v.character,v.local,t,1,v.miiVoice)); }
   v.actionCount = in.actionCount;
  }
  bool voicePlaying(Engine& e, const VoiceAudio& v) const { return e.attached(v.main.h); }
@@ -954,6 +1043,10 @@ struct RaceAudioLayer::Impl {
  // fn_1_355318 (8086129c): a voice started; volume by character.
  void voiceStarted(Engine& e, int i, s32 id, int type, Slot& s, bool echo, bool result, bool twoD) {
   VoiceAudio& v = voices[i];
+  if(v.local&&!echo&&type==2){
+   if(bit(frame.kart[i].status,Star))e.markLedCue(s.h,ledAudio::Star);
+   if(bit(frame.kart[i].status,Mega))e.markLedCue(s.h,ledAudio::Mega);
+  }
   voicePitch(e, v, s);
   if (type != 0x1c) v.slipFrames = 0;
   v.curFrames = 0; v.pendingType = -1; v.pendingDelay = 0;
@@ -962,7 +1055,7 @@ struct RaceAudioLayer::Impl {
   if (!echo) { v.curType = type; voiceEcho(e, v, id, type, twoD); }
   else if (v.echoVolume <= 0.0f) volume = v.state == 2 ? 0.5f : v.state == 3 ? 0.6f : 1.0f;
   else volume = v.echoVolume;
-  volume *= result ? voice::Volume2D[v.character] : voice::Volume3D[v.character];
+  volume *= v.character>=24?(result?.9f:.82f):(result ? voice::Volume2D[v.character] : voice::Volume3D[v.character]);
   if (v.curType == 0x10) volume *= 0.75f; else if (v.curType == 0x1c) volume *= 0.85f;
   volume = std::min(volume, 1.0f);
   if (e.attached(s.h)) e.setVolume(s.h, volume);
@@ -1008,7 +1101,7 @@ struct RaceAudioLayer::Impl {
    if (!v.local) return false;
    t = v.character == 1 ? 0x12 : v.character == 4 ? 0x13 : 7;
   } else if (type == 0x1b && v.curType == 0x18) { type = 0x1a; t = 0x1a; }
-  t = voice::Remap[v.character][v.local ? 1 : 0][t & 31];
+  t = raceVoiceRemap(v.character,v.local,t & 31);
   if (t < 0 || t >= 29) { v.echoNext = false; return false; }
   if (mode == 3) stopVoice(e, v, 2);
   Picker& pk = v.picker[t];
@@ -1089,6 +1182,15 @@ struct RaceAudioLayer::Impl {
   v.fellInWater = false;
   const u32* w = frame.kart[i].status;
   if (!frame.kart[i].finished || bit(w, Bullet) || !v.local || v.finishDone) return;
+  if(v.finishHandle.valid()){
+   if(e.started(v.finishHandle)){
+    v.finishDone=true;
+    if(owner)owner->resultVoice.store(u32(v.finishSoundId),std::memory_order_relaxed);
+    return;
+   }
+   if(e.attached(v.finishHandle))return;
+   v.finishHandle={}; // preparation timed out or was evicted before playback
+  }
   const int result = type - 0x1d;
   s32 id;
   Picker* pk = nullptr;
@@ -1103,9 +1205,8 @@ struct RaceAudioLayer::Impl {
   if (!voiceStart2D(e, v.main, id)) return;
   voiceStarted(e, i, id, type, v.main, false, true, true);
   if (pk) pk->note(id);
-  if (owner) owner->resultVoice.store(u32(id), std::memory_order_relaxed);
+  v.finishHandle=v.main.h;v.finishSoundId=id;
   if (v.character == 0x17) startLimitedVoice(e, i, type == 0x1d ? 0xf6a : type == 0x1f ? 0xf6c : 0xf6b);
-  v.finishDone = true;
  }
  // fn_1_27CBF0 (80783f98): 0 first, 1 within the threshold, 2 below (GP / VS).
  unsigned resultOf(const RaceAudioKart& in) const {
@@ -1134,7 +1235,7 @@ struct RaceAudioLayer::Impl {
   if (c & cue::Fall) voiceRequest(e, i, in.fallVoice);             // Kart::Collision::ActivateOOB
   if (in.actionCount != v.actionCount) {                            // Kart::Damage::SetDamage
    v.actionCount = in.actionCount;
-   if (in.action >= 0) voicePlay(e, i, damageVoice(in.action));
+   if (in.action >= 0 && voicePlay(e, i, damageVoice(in.action)) && v.local) e.markLedCue(v.main.h,ledAudio::Hit);
   }
   if (c & cue::PowerHit) voiceRequest(e, i, 5);                    // CheckKartCollision power-up contact
   if (c & cue::Bump) voicePlay(e, i, std::fabs(in.bump) > 24.0f ? 0x12 : 5);   // fn_1_355180 from fn_1_609F4
@@ -1151,12 +1252,12 @@ struct RaceAudioLayer::Impl {
    if (v.slipFrames < 0x3c) { if (v.slipFrames == 0x1e) voicePlay(e, i, 0x1c); ++v.slipFrames; }
    v.inSlip = true;
   }
-  const bool wheelie = bit(w, Wheelie);
-  if ((c & cue::Wheelie) || (wheelie && !v.wasWheelie)) {           // fn_1_354FDC from StartWheelie
-   const int t = bit(w, Wheelie) ? 0xf : 0x10;
+  const bool wheelie=bit(w,Wheelie);
+  if ((c & cue::Wheelie)||(wheelie&&!v.wasWheelie)) {                                           // fn_1_354FDC from StartWheelie
+   const int t = in.canWheelie ? 0xf : 0x10;                        // fn_1_81118: VO_*_WLE, else WLE_FAIL
    if (v.pendingType == -1 || voicePriority(v, v.pendingType, t)) { v.pendingType = t; v.pendingDelay = t == 0xf ? 10 : 0x14; }
   }
-  v.wasWheelie = wheelie;
+  v.wasWheelie=wheelie;
   // fn_1_354D84 from Kart::Status::UpdateCollisions: landing (local racer), by
   // the driver's airtime two model updates back.
   if (bit(w, GroundStart) && v.local) landingVoice(e, i);
@@ -1287,7 +1388,7 @@ struct RaceAudioLayer::Impl {
   if (!slot) return;
   slot->history = {}; slot->flat = false;
   Ambient a = ambientFor(e, id, o.actor, &slot->history);
-  if (e.holdSound(slot->h, id, nullptr, &a)) noteItem(RaceAudioLayer::QaLoop);
+  if (e.holdSound(slot->h, id, nullptr, &a)) {noteItem(RaceAudioLayer::QaLoop);if(id==0x103)e.markLedCue(slot->h,ledAudio::BlueLaunch);}
  }
  void itemAmbient(Engine& e, ItemObjAudio& o) {
   for (auto& s : o.limited) {
@@ -1337,7 +1438,9 @@ struct RaceAudioLayer::Impl {
    case ItemHit: if (o) itemStart(e, *o, ItemObjSound[object][1]); break;
    case ItemExplode:
     if (o) itemStart(e, *o, c.kind == KindBlue ? 0x105 : c.kind == KindBobomb ? 0x109 : 0);
-    if (c.kind == KindBlue) globalSound(e, 0x106);   // 807a363c: SE_ITM_HANE_BOMB_ECHO, global
+    // Bob-omb 8079b6c8..d0 and Blue 807a363c both request the global
+    // explosion echo in addition to their distance-controlled blast.
+    if (c.kind == KindBlue || c.kind == KindBobomb) globalSound(e, 0x106);
     break;
    case ItemEquip:
     if (c.player < 12 && karts[c.player].present && karts[c.player].local) startLimited(e, karts[c.player], 0xf6);
@@ -1421,10 +1524,17 @@ struct RaceAudioLayer::Impl {
    break;
   case ItemBoxBreak: {    // ObjItemBox kart collision (808151a4): Object::StartSoundLimited on the box
    // The box's ObjectActor (id 0x65, always audible) at the box, below its 180-unit hover.
-   ObjAudio& b = boxActors[nextBoxActor++ % boxActors.size()];
-   for (Slot* s : {&b.limited[0], &b.limited[1], &b.limited[2], &b.limited[3]}) if (e.attached(s->h)) e.stop(s->h, 0);
+   auto free=std::find_if(boxActors.begin(),boxActors.end(),[&](const ObjAudio& b){
+    for(const auto& s:b.limited)if(e.attached(s.h))return false;
+    return !e.attached(b.voice.h);
+   });
+   if(free==boxActors.end()){
+    if(boxActors.size()>=VoiceMax)break;
+    boxActors.emplace_back();free=boxActors.end()-1;
+   }
+   ObjAudio& b = *free;
    b = ObjAudio{};
-   b.live = true; b.id = 0x65; b.mode = 1;
+   b.live = true; b.id = 0x65; b.mode = 1;b.localFeedback=p>=0&&frame.kart[p].local;
    b.actor.userParam = objectUserParam(0x65, 1, 1.0f, frame.course);
    place(b.actor, b.placed, {c.position.x, c.position.y - 180.0f, c.position.z});
    objectStart(e, b, 0xf4, 0.0f);   // SE_ITM_BOX_BRK
@@ -1462,7 +1572,11 @@ struct RaceAudioLayer::Impl {
  // listener volume averaged over the local players.
  void globalSound(Engine& e, u32 id) {
   global.flat = true;
-  if (!e.startSound(global.h, id)) return;
+  // Keep the original global handle/lifetime. Only lightning gets higher
+  // instance and hardware-note priority on the bounded 3DS audio backend.
+  StartInfo lightning;lightning.playerPriority=100;lightning.channelPriority=96;
+  if (!e.startSound(global.h, id, id==sid::ThndrUse?&lightning:nullptr)) return;
+  if(id>=sid::Pow1&&id<=sid::Pow1+2)e.markLedCue(global.h,ledAudio::Pow);
   e.setVolume(global.h, listener.volume);
   noteItem(RaceAudioLayer::QaGlobal);
  }
@@ -1475,7 +1589,7 @@ struct RaceAudioLayer::Impl {
   if (!slot) return;
   slot->history = {}; slot->flat = false;
   Ambient a = ambientFor(e, id, g.actor, &slot->history);
-  if (e.startSound(slot->h, id, nullptr, &a)) noteItem(RaceAudioLayer::QaScreen);
+  if (e.startSound(slot->h, id, nullptr, &a)) {noteItem(RaceAudioLayer::QaScreen);e.markLedCue(slot->h,ledAudio::Blooper);}
  }
  // ---- RaceAmbienceMgr (RaceSound's SoundTriggers ask; race_ambience.hpp) ----
  void ambienceOp(Engine& e, const AmbienceOp& op) {
@@ -1535,6 +1649,25 @@ struct RaceAudioLayer::Impl {
    e.setAmbient(s.h, ambientFor(e, e.soundId(s.h), o.actor, &s.history));
   }
  }
+ // CoinUnit 8086bb08 / 8086c79c calls its own ObjectActor. Routing these
+ // through KartActor's four slots also applies SetNonLocalVolumeAndPriority
+ // to a CPU's coins every tick, progressively making an unfinished pickup
+ // the first victim of unrelated item/object sounds. Keep independent actors
+ // until playback ends; the archive/NDSP budgets still bound concurrency.
+ void coinSound(Engine& e, Vec3f position, u32 sound, bool local) {
+  auto free=std::find_if(coinActors.begin(),coinActors.end(),[&](const ObjAudio& o){
+   for(const auto& s:o.limited)if(e.attached(s.h))return false;
+   return true;
+  });
+  if(free==coinActors.end()){
+   if(coinActors.size()>=VoiceMax)return;
+   coinActors.emplace_back();free=coinActors.end()-1;
+  }
+  auto& o=*free;o=ObjAudio{};o.live=true;o.id=0x73;o.mode=1;o.localFeedback=local;
+  o.actor.userParam=objectUserParam(o.id,o.mode,1.f,frame.course);
+  place(o.actor,o.placed,position);
+  objectStart(e,o,sound,0.f);
+ }
  // ---- Course objects ----
  bool playing(Engine& e, const ObjAudio& o, u32 sound) const {
   for (const auto& s : o.limited) if (e.attached(s.h) && e.soundId(s.h) == sound) return true;
@@ -1568,9 +1701,13 @@ struct RaceAudioLayer::Impl {
   if (!slot) return nullptr;
   slot->history = {}; slot->flat = false;
   Ambient a = ambientFor(e, sound, o.actor, &slot->history);
-  const bool ok = hold ? e.holdSound(slot->h, sound, nullptr, &a) : e.startSound(slot->h, sound, nullptr, &a);
+  // Local pickups remain feedback; other object slots are distance-ranked.
+  if (o.localFeedback) a.distancePriority = 96;
+  const StartInfo* info = nullptr;
+  const bool ok = hold ? e.holdSound(slot->h, sound, info, &a) : e.startSound(slot->h, sound, info, &a);
   if (!ok) return nullptr;
   noteItem(RaceAudioLayer::QaObject);
+  traceObject(e, o, *slot, true);
   return slot;
  }
  // Object::StartSoundLimited: ObjectActor::StartNewSoundLimited (8070645c) or
@@ -1664,16 +1801,49 @@ struct RaceAudioLayer::Impl {
   if ((o.id == 0x193 || o.id == 0xf2) && (sound == 0x292 || sound == 0x293) && playing(e, o, sound)) return;
   o.voice.history = {}; o.voice.flat = false;
   Ambient a = ambientFor(e, sound, o.actor, &o.voice.history);
-  if (e.startSound(o.voice.h, sound, nullptr, &a)) noteItem(RaceAudioLayer::QaObject);
+  if (e.startSound(o.voice.h, sound, nullptr, &a)) { noteItem(RaceAudioLayer::QaObject); traceObject(e, o, o.voice, true); }
+ }
+ void traceObject(Engine& e, const ObjAudio& o, const Slot& slot, bool initial) {
+  if (!frame.traceObjects || (!initial && frame.tick % 60 != 0)) return;
+  const Ambient* a = e.ambient(slot.h);
+  if (!a) return;
+  const Vec3f p=o.actor.position, l=listener.position;
+  const float dx=p.x-l.x, dy=p.y-l.y, dz=p.z-l.z;
+  RaceAudioLayer::ObjectTrace t;
+  t.tick=frame.tick; t.sound=e.soundId(slot.h); t.userParam=o.actor.userParam;
+  t.object=o.id; t.course=frame.course; t.index=o.index; t.mode=o.mode;
+  t.initial=initial; t.started=e.started(slot.h); t.muted=o.muted;
+  t.position=p; t.listener=l; t.distance=std::sqrt(dx*dx+dy*dy+dz*dz);
+  t.volume=a->volume; t.pan=a->pan;
+  owner->recordObjectTrace(t);
  }
  void objectAmbient(Engine& e, ObjAudio& o) {
   for (Slot* s : {&o.limited[0], &o.limited[1], &o.limited[2], &o.limited[3], &o.voice}) {
    if (!e.attached(s->h)) { s->history = {}; continue; }
-   e.setAmbient(s->h, ambientFor(e, e.soundId(s->h), o.actor, &s->history));
+   Ambient a = ambientFor(e, e.soundId(s->h), o.actor, &s->history);
+   if (o.localFeedback) a.distancePriority = 96;
+   e.setAmbient(s->h, a);
+   traceObject(e, o, *s, false);
   }
  }
  // One game frame of course objects: ObjectActor::Update positions, the
  // ambient update, this tick's calls, then the object toggle.
+ void stopBalloons(Engine& e){
+  if(!balloons)return;
+  for(auto& o:*balloons)for(auto& slot:o.limited)if(e.attached(slot.h))e.stop(slot.h,0);
+  balloons.reset();
+ }
+ void balloonFrame(Engine& e){
+  if(!frame.balloons){stopBalloons(e);return;}
+  if(!balloons)balloons=std::make_unique<std::array<ObjAudio,120>>();
+  for(unsigned i=0;i<frame.balloons&&i<balloons->size();++i){auto& o=(*balloons)[i];
+   if(!o.live){o.live=true;o.id=0x219a;o.mode=1;o.index=i;o.actor.userParam=objectUserParam(o.id,o.mode,1.f,frame.course);}
+   place(o.actor,o.placed,frame.balloon[i]);objectAmbient(e,o);
+  }
+  for(unsigned i=0;i<frame.balloonSounds&&i<frame.balloonSound.size();++i){const auto& c=frame.balloonSound[i];
+   if(c.unit<frame.balloons&&c.unit<balloons->size())objectStart(e,(*balloons)[c.unit],c.sound,0.f);
+  }
+ }
  void objectFrame(Engine& e) {
   for (int n = 0; n < frame.objects && n < int(objects.size()); ++n) {
    const RaceAudioObject& in = frame.object[n];
@@ -1695,31 +1865,45 @@ struct RaceAudioLayer::Impl {
    const RaceAudioObjectSound& c = frame.objectSound[n];
    if (c.slot >= frame.objects || c.slot >= objects.size()) continue;
    ObjAudio& o = objects[c.slot];
+   // Only the ring's idle-to-shot transition requests the object fallback.
+   // A successful local KartActor call in this tick suppresses the duplicate.
+   if (o.id == 0x17a && c.sound == sid::RbwStarRing && c.call == RaceAudioObjectSound::Start) {
+    if (!starRingLocalPlayed) {
+     objectStart(e, o, c.sound, starRingCombo);
+     starRingCombo = std::min<unsigned>(starRingCombo + 1, 3);
+     starRingCooldown = 80;
+    }
+    continue;
+   }
    switch (c.call) {
    case RaceAudioObjectSound::Start: objectStart(e, o, c.sound, c.value); break;
    case RaceAudioObjectSound::Hold: objectHold(e, o, c.sound, c.value); break;
    case RaceAudioObjectSound::StartNew: objectStartNew(e, o, c.sound, c.value); break;
    case RaceAudioObjectSound::Voice: objectVoice(e, o, c.sound); break;
    case RaceAudioObjectSound::Animation:
-    if(auto* s=objectStart(e,o,c.sound,0.f))e.setVolume(s->h,c.value);
+    if(auto* s=objectStart(e,o,c.sound,0.f)){e.setVolume(s->h,c.value);e.setPitch(s->h,c.animationPitch);}
     break;
    default: break;
    }
   }
   for (auto& b : boxActors) if (b.live) objectAmbient(e, b);
+  for (auto& c : coinActors) if (c.live) objectAmbient(e, c);
   // SortAndToggleActors runs the objects on the frames the racers skip.
   if (toggleOdd) return;
   struct Near { f32 d; int i; };
-  std::array<Near, 128> order{}; int count = 0;
+  std::array<Near, 248> order{}; int count = 0;
   for (int n = 0; n < frame.objects && n < int(objects.size()); ++n) {
    ObjAudio& o = objects[n];
    if (objectAlwaysAudible(o.id)) { o.muted = false; continue; }
    const Vec3f& p = o.actor.position;
    order[count++] = {std::fabs(listener.position.z - p.z) + std::fabs(listener.position.x - p.x) + std::fabs(listener.position.y - p.y), n};
   }
-  std::stable_sort(order.begin(), order.begin() + count, [](const Near& a, const Near& b) { return a.d < b.d; });
+  if(balloons)for(unsigned i=0;i<frame.balloons&&i<balloons->size();++i){const auto& p=(*balloons)[i].actor.position;
+   order[count++]={std::fabs(listener.position.z-p.z)+std::fabs(listener.position.x-p.x)+std::fabs(listener.position.y-p.y),int(objects.size()+i)};}
+  mkw::boundedStableSort(order, count, [](const Near& a, const Near& b) { return a.d < b.d; });
   for (int j = 0; j < count; ++j) {
-   ObjAudio& o = objects[order[j].i];
+   const auto index=unsigned(order[j].i);
+   ObjAudio& o = index<objects.size()?objects[index]:(*balloons)[index-objects.size()];
    const bool muted = j >= ObjectsAudible;
    if (!muted && o.muted) o.actor.velocity = {};
    o.muted = muted;
@@ -1751,7 +1935,20 @@ struct RaceAudioLayer::Impl {
     if (d > 6000.0f || d < 0.0f) continue;
     any = true; dist = d;
    }
-  if (!any) return;
+  if (!any) {
+   // CtrlRaceChase -> ItemWarningMgr::PlayUntargetedWarning (80713d08).
+   // Share the original handle: a targeted 0x118 warning has precedence.
+   // raceState is the AUDIO section state (4/6 while racing),
+   // not RaceManager's stage enum. itemFrame already gates intro.
+   if(!frame.chaseWarning)return;
+   if(e.attached(alarm.h)&&e.soundId(alarm.h)==0x118)return;
+   alarm.flat=true;e.holdSound(alarm.h,0x119);
+   const float rate=std::clamp(frame.chaseRate,0.f,1.6f);
+   e.setPan(alarm.h,frame.chasePan);
+   e.setVolume(alarm.h,.2f+.5f*rate);
+   e.setTempoRatio(alarm.h,1.f+.625f*rate);
+   return;
+  }
   alarm.flat = true;
   e.holdSound(alarm.h, 0x118);
   const f32 t = (6000.0f - dist) / 6000.0f;
@@ -1772,7 +1969,7 @@ struct RaceAudioLayer::Impl {
    const auto& p = it.position;
    order[n++] = {std::fabs(listener.position.z - p.z) + std::fabs(listener.position.x - p.x) + std::fabs(listener.position.y - p.y), it.index};
   }
-  std::stable_sort(order.begin(), order.begin() + n, [](const Near& a, const Near& b) { return a.d < b.d; });
+  mkw::boundedStableSort(order, n, [](const Near& a, const Near& b) { return a.d < b.d; });
   for (int j = 0; j < n; ++j) {
    ItemObjAudio& o = items[order[j].i % items.size()];
    const bool muted = j >= 2;
@@ -1781,6 +1978,7 @@ struct RaceAudioLayer::Impl {
   }
  }
  void stopAll(Engine& e) {
+  stopBalloons(e);
   for (auto& k : karts) k.eachSlot([&](Slot& s) { if (e.attached(s.h)) e.stop(s.h, 0); s = Slot{}; });
   for (auto& v : voices) {
    for (Slot* s : {&v.main, &v.echo, &v.limited[0], &v.limited[1], &v.limited[2], &v.limited[3]}) { if (e.attached(s->h)) e.stop(s->h, 0); *s = Slot{}; }
@@ -1794,6 +1992,7 @@ struct RaceAudioLayer::Impl {
   for (auto& s : lakitu.limited) { if (e.attached(s.h)) e.stop(s.h, 0); s = Slot{}; }
   for (auto& o : objects) for (Slot* s : {&o.limited[0], &o.limited[1], &o.limited[2], &o.limited[3], &o.voice}) { if (e.attached(s->h)) e.stop(s->h, 0); *s = Slot{}; }
   for (auto& o : boxActors) for (Slot* s : {&o.limited[0], &o.limited[1], &o.limited[2], &o.limited[3]}) { if (e.attached(s->h)) e.stop(s->h, 0); *s = Slot{}; }
+  for (auto& o : coinActors) for (auto& s : o.limited) { if (e.attached(s.h)) e.stop(s.h, 0); s = Slot{}; }
   for (Slot* s : {&roulette, &alarm, &global, &oneShot}) { if (e.attached(s->h)) e.stop(s->h, 0); *s = Slot{}; }
  }
 };
@@ -1806,6 +2005,22 @@ bool RaceAudioLayer::push(const RaceAudioFrame& f) {
  if (head - tail_.load(std::memory_order_acquire) >= Ring) return false;
  ring_[head % Ring] = f;
  head_.store(head + 1, std::memory_order_release);
+ return true;
+}
+
+void RaceAudioLayer::recordObjectTrace(const ObjectTrace& t) {
+ const u32 h=traceHead_.load(std::memory_order_relaxed);
+ if(h-traceTail_.load(std::memory_order_acquire)>=TraceRing) {
+  objectTraceDropped.fetch_add(1,std::memory_order_relaxed); return;
+ }
+ objectTrace_[h%TraceRing]=t;
+ traceHead_.store(h+1,std::memory_order_release);
+}
+bool RaceAudioLayer::takeObjectTrace(ObjectTrace& t) {
+ const u32 tail=traceTail_.load(std::memory_order_relaxed);
+ if(tail==traceHead_.load(std::memory_order_acquire)) return false;
+ t=objectTrace_[tail%TraceRing];
+ traceTail_.store(tail+1,std::memory_order_release);
  return true;
 }
 
@@ -1824,6 +2039,7 @@ void RaceAudioLayer::gameFrame(Engine& e) {
  const u32 tail = tail_.load(std::memory_order_relaxed);
  if (tail == head_.load(std::memory_order_acquire)) return;
  m.frame = ring_[tail % Ring];
+ m.starRingLocalPlayed = false;
  tail_.store(tail + 1, std::memory_order_release);
  // Karts present now get their EngineMgr (KartActor::Link -> EngineMgr::Init).
  for (int i = 0; i < m.frame.karts && i < 12; ++i) {
@@ -1842,6 +2058,8 @@ void RaceAudioLayer::gameFrame(Engine& e) {
  // RaceMgr::UpdatePlayerMatrix: the listener from the camera (scale 0.99).
  const Vec3f before = m.listener.position;
  m.listener.lookAt(m.frame.eye, m.frame.target, {0, 1, 0}, 0.99f);
+ m.e3d.swapPan=m.frame.mirror;
+ m.e3d.speakerMode=e.outputMode();
  m.listener.velocity = m.listenerPlaced ? Vec3f{m.listener.position.x - before.x, m.listener.position.y - before.y, m.listener.position.z - before.z} : Vec3f{};
  m.listenerPlaced = true;
  // RaceMgr::Calc -> RaceAmbienceMgr::Update: this tick's zone and intro
@@ -1862,7 +2080,10 @@ void RaceAudioLayer::gameFrame(Engine& e) {
  m.toggle();
  m.voicePitchTracks(e);
  if (m.frame.raceState != 0 && m.frame.raceState != 2) m.itemFrame(e);
+ m.balloonFrame(e);
  m.objectFrame(e);
+ if (m.starRingCooldown) --m.starRingCooldown;
+ else m.starRingCombo = 0;
  std::uint32_t playing = 0;
  for (auto& k : m.karts) k.eachSlot([&](Slot& s) { playing += e.attached(s.h); });
  framesUsed.fetch_add(1, std::memory_order_relaxed); actorSounds.store(playing, std::memory_order_relaxed);

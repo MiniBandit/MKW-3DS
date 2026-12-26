@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <memory>
 #include <mkw/math.hpp>
+#include <mkw/renderer.hpp>
 namespace Kinoko::Kart { class KartObject; }
 namespace mkw {
 class Renderer;
@@ -9,6 +10,9 @@ struct LakituInput {
     const Kinoko::Kart::KartObject* kart=nullptr;
     unsigned stage=0,timer=0,lap=1,lapCount=3;
     bool introHeld=true,finished=false;
+    // JugemManager_createJugems (PAL 0x8071E480): a Time Trial replay's Lakitu has no
+    // goal switch (fn_1_211CA0), so no flag at its finish.
+    bool goal=true;
     Vec3 cameraForward{0,0,1};
 };
 // The start signal's count-down clip, jg_cd (270 frames, played once). Retail
@@ -36,12 +40,15 @@ public:
     void reset();
     void step(const LakituInput&);
     void draw(Renderer&);
+    // His shadow volume on the ground: call before draw (see lakitu.cpp).
+    void drawGroundVolume(Renderer&);
     // Audio::ObjectActor on Lakitu::Player (+0x214): the sound held this tick
     // (UpdateRespawn 80720314 SE_JUGEM_RESCUE, UpdateBackwards 80720abc
     // SE_JUGEM_REVERSE; 0 for none), and where Lakitu is.
     uint16_t soundLoop()const;
     Vec3 position()const;
 private:
+    bool shadowPose(C3D_Mtx&)const;
     struct Impl;std::unique_ptr<Impl> impl_;
 };
 }

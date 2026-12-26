@@ -1,0 +1,10 @@
+# Converted assets of 0.8.0 (staff ghosts, Online and ghost menu labels, the online menu pages, exhaust smoke,
+# and ethanseagull's merged cooks: texel-budget courses, ordered LZ4 packs, ADPCM movie audio,
+# every file packed: menu.pak, race.pak, stream.pak; ethanseagull 1.2.x: course .cord order,
+# welded racers, race loading picture made from the disc).
+# Every older build has to be rebuilt.
+# windows_legacy: no older Windows recipe is accepted for these files.
+# recipe records the cook/package tools reviewed for these assets.
+stamp 3ce2442345b8b385a556b664ef6ca985
+windows_legacy 3ce2442345b8b385a556b664ef6ca985
+recipe 1ee132464d854595415109fb068a8912

@@ -12,11 +12,13 @@
 #include <game/kart/KartSuspensionPhysics.hh>
 #include <game/kart/Status.hh>
 #include <game/kart/KartAction.hh>
+#include <game/kart/KartCollide.hh>
 #include <game/field/ObjectDirector.hh>
 #include <game/field/ObjectDrivableDirector.hh>
 #include <game/field/obj/ObjectBase.hh>
 #include <game/system/RaceConfig.hh>
 #include <game/system/RaceManager.hh>
+#include <game/system/CourseMap.hh>
 #include <algorithm>
 #include <cstring>
 
@@ -48,13 +50,19 @@ void fillRaceAudioFrame(RaceAudioFrame& f, snd::Vec3f eye, snd::Vec3f target) {
  f.eye = eye; f.target = target;
  const auto* manager = K::Kart::KartObjectManager::Instance();
  const auto& scenario = K::System::RaceConfig::Instance()->raceScenario();
+ f.mirror=scenario.mirror;
  f.karts = std::uint8_t(std::min<unsigned>(scenario.playerCount, 12));
  for (unsigned i = 0; i < f.karts; ++i) {
   RaceAudioKart& k = f.kart[i];
   auto* kart = manager->object(i);
   const auto& player = scenario.players[i];
-  k.present = kart != nullptr;
-  if (!kart) continue;
+  // A Time Trial ghost's KartActor starts nothing (PAL 0x807082D8, 0x807077BC; from
+  // ThePhilosophicalOne's PR #76): no engine, road, drift, item or voice sound. When
+  // racer 0 is the ghost too (Watch the Replay) it sounds as usual.
+  using PlayerType = K::System::RaceConfig::Player::Type;
+  const bool silentGhost = player.type == PlayerType::Ghost && scenario.players[0].type != PlayerType::Ghost;
+  k.present = kart != nullptr && !silentGhost;
+  if (!k.present) continue;
   const auto p = kart->pos();
   k.position = {p.x, p.y, p.z};
   const auto& v = kart->dynamics()->velocity();
@@ -62,10 +70,39 @@ void fillRaceAudioFrame(RaceAudioFrame& f, snd::Vec3f eye, snd::Vec3f target) {
   auto* move = kart->move();
   k.speed = move->speed(); k.speedRatioCapped = move->speedRatioCapped(); k.baseSpeed = move->baseSpeed();
   k.startBoostCharge = kart->state()->startBoostCharge();
+  k.canWheelie = move->canWheelie();
   // A half-pipe trick start (retail fn_1_64AAC, Kinoko KartHalfPipe::activateTrick
   // setting ZipperTrick): Kinoko cues no sound there, so take the rising edge.
   const bool zipperTrick = kart->status().onBit(K::Kart::eStatus::ZipperTrick);
   if (zipperTrick && !(k.status[47 / 32] & (1u << (47 % 32)))) k.cues |= cue::ZipperTrick;
+  // The same entry edge as KartItemEffects::WaterFall. Static pocha
+  // surfaces use the captured collision slot; Psea uses Diving. A plain
+  // cliff fall must not gain a water sound merely from its fall voice.
+  const bool beforeRespawn = kart->status().onBit(K::Kart::eStatus::BeforeRespawn);
+  if (beforeRespawn && !(k.status[0] & (1u << 4))) {
+   const auto* objects = K::Field::ObjectDirector::Instance();
+   bool water = objects && objects->psea() && kart->status().onBit(K::Kart::eStatus::Diving);
+   if (kart->collide()->oobWaterHeightSlot() >= 0)
+    if (const auto* map = K::System::CourseMap::Instance())
+     for (std::uint16_t j = 0; j < map->getGeoObjCount(); ++j) {
+      const auto* object = map->getGeoObj(j);
+      if (object->id() == 7 && (object->presenceFlag() & 1)) { water = true; break; }
+     }
+   if (water) k.cues |= cue::WaterSplash;
+   if (kart->collide()->oobLavaHeightSlot() >= 0)
+    if (const auto* map = K::System::CourseMap::Instance())
+     for (std::uint16_t j = 0; j < map->getGeoObjCount(); ++j) {
+      const auto* object = map->getGeoObj(j);
+      if (object->id() == 17 && (object->presenceFlag() & 1)) { k.cues |= cue::LavaSplash; break; }
+     }
+   // EffectsMgr +0x16: Rainbow's fall effect needs the course's "entry" object.
+   if (kart->collide()->rainbowFall())
+    if (const auto* map = K::System::CourseMap::Instance())
+     for (std::uint16_t j = 0; j < map->getGeoObjCount(); ++j) {
+      const auto* object = map->getGeoObj(j);
+      if (object->id() == 0x12 && (object->presenceFlag() & 1)) { k.rainbowFall = true; break; }
+     }
+  }
   std::memcpy(k.status, &kart->status(), sizeof k.status);
   k.moveFlags = move->ssmtCharged() ? 4 : 0;
   k.driftState = std::uint8_t(move->driftState());
@@ -84,6 +121,7 @@ void fillRaceAudioFrame(RaceAudioFrame& f, snd::Vec3f eye, snd::Vec3f target) {
   const auto taken = move->takeSoundCues();
   k.cues |= taken.cues;
   k.bumpedBy |= taken.bumpedBy;
+  k.powerObjectContact |= taken.powerObjectContact;
   if (taken.cues & cue::Bump) k.bump = taken.bump;
   if (taken.cues & cue::Fall) k.fallVoice = taken.fallVoice;
   if (taken.cues & cue::SoundTrigger) k.soundZone = taken.soundZone;
@@ -95,23 +133,27 @@ void fillRaceAudioFrame(RaceAudioFrame& f, snd::Vec3f eye, snd::Vec3f target) {
    k.finished = p.finished(); k.rank = std::uint8_t(p.finishOrder());
   }
   k.vehicle = std::uint8_t(player.vehicle); k.character = std::uint8_t(player.character);
-  k.local = player.type == K::System::RaceConfig::Player::Type::Local;
+  // Watch the Replay: the ghost driving racer 0 sounds as the player's own kart.
+  k.local = player.type == K::System::RaceConfig::Player::Type::Local ||
+          (i == 0 && player.type == K::System::RaceConfig::Player::Type::Ghost);
  }
 }
 
 void fillRaceAudioItems(RaceAudioFrame& f, const RaceItems& items) {
  f.items = 0;
  const auto& actors = items.actors();
- for (unsigned i = 0; i < actors.size() && f.items < f.item.size(); ++i) {
+ items.forEachActorSlot([&](unsigned i) {
+  if (f.items >= f.item.size()) return false;
   const ItemActor& a = actors[i];
-  if (!a.active) continue;
+  if (!a.active) return true;
   RaceAudioItem& o = f.item[f.items++];
   const Vec3 p = a.visualPosition();
   o.position = {p.x, p.y, p.z}; o.index = std::uint8_t(i); o.kind = std::uint8_t(a.kind);
   o.object = std::uint8_t(items::retailObjectId(a.kind));
   o.phase = a.guidance.phase; o.target = a.target;
   o.explosion = a.explosion; o.scattered = a.scattered; o.settled = a.settled;
- }
+  return true;
+ });
  for (const ItemSound& s : items.sounds()) {
   if (f.itemSounds >= f.itemSound.size()) break;
   RaceAudioItemSound& o = f.itemSound[f.itemSounds++];
@@ -178,7 +220,7 @@ void fillRaceAudioObjects(RaceAudioFrame& f) {
   int slot = registry.find(c.object);
   if (slot < 0) { const int m = dir->flowTable().soundMode(c.object->id()); slot = registry.add(c.object, m == 3 ? 3 : 1); }
   if (slot < 0 || f.objectSounds >= f.objectSound.size()) continue;
-  f.objectSound[f.objectSounds++] = {std::uint16_t(slot), c.sound, std::uint8_t(c.call), c.value};
+  f.objectSound[f.objectSounds++] = {std::uint16_t(slot), c.sound, std::uint8_t(c.call), c.value, c.animationPitch};
  }
  f.objects = registry.count;
  for (int i = 0; i < registry.count; ++i) {

@@ -1,137 +1,194 @@
 # Mario Kart Wii 3DS
 
-A native Nintendo 3DS port of Mario Kart Wii, continued by **MiniBandit** from
-the original port by **dudewhat**.
+A native Nintendo 3DS port of Mario Kart Wii: **dudewhat**'s original port,
+continued by **MiniBandit**.
 
-This repository contains **no Nintendo files**. It builds an installable CIA
-on your own computer from your own Mario Kart Wii disc.
+This repository contains **no Nintendo game files**. It builds an installable
+CIA on your own computer from your own Mario Kart Wii disc.
 
 It isn't an emulator. The game runs natively on the 3DS: kart physics come from
 [Kinoko](https://github.com/vabold/Kinoko), a recreation of Mario Kart Wii's
-physics, and rendering, audio and menus are written for the 3DS hardware. The
-builder converts the disc's courses, characters, vehicles, menus, movies and
-sound into 3DS formats.
+physics, and rendering, audio and menus are written for the 3DS hardware.
 
-## What's new in this continuation
+## Features
 
-On top of dudewhat's original release (Solo VS, 24 drivers, the 6 starting
-vehicles each):
+- **Grand Prix** in 50cc, 100cc, 150cc and Mirror, with cup progression, unlocks, award ceremonies and the staff credits
+- **Time Trials** with saved records, **solo and team VS**, **Balloon Battle and Coin Runners** on all ten arenas
+- **All characters and vehicles**, including the unlockables and your own **3DS Miis as drivers**
+- **Four licenses** with saved identities, rules, records and settings
+- **Two-screen menus**, race results and maps, with the Wii's materials, animations, particles and audio restored
+- **Stereoscopic 3D** on New 3DS and New 3DS XL: push the 3D slider up (down shows the sharper 800px picture)
+- **Dynamic shadows** and **notification LED** effects, set per license
+- Distance-based opponent detail, for demanding courses
+- **Online Grand Prix** for up to 12 players: the host's cup, four races, then the award ceremony with everyone's license names. Console to console, no server; on the same Wi-Fi no code at all ([how to play online](docs/ONLINE-TESTING.md))
+- Any license can have **everything unlocked**: when you make it, or later in License Settings
 
-- **Grand Prix** in 50cc (karts), 100cc (bikes) and 150cc: the cup's four courses in order, with points and standings
-- **Time Trials**: solo, a Triple Mushroom, best time per course saved to the SD card
-- **All 12 vehicles** for every driver, including the unlockables
-- **Speedometer** on the race HUD (SELECT toggles it)
-- **Tricks on R** off ramps (Mario Kart 7 style), plus X/Y for tricks and wheelies
-- **Smoke and dust**: start-boost smoke, burnout, drift smoke, off-road dust, landing puffs
-- **Balloon Battle** on all ten arenas, with CPU opponents, balloon scoring and a three-minute match
-- Model and HUD fixes
-- HOME Menu name and icon, and the standard Nintendo 3DS start-up logo
+- **Riivolution mods** that replace files (custom tracks, textures, music, models), built in from the `mods` folder ([how](docs/MODS.md))
 
-Still in progress: Coin Runners and Team VS. Not yet: Mirror, online play.
+See [CHANGELOG.md](CHANGELOG.md) for the full list.
 
 ## What you need
 
-- **Mario Kart Wii (USA)**, game ID `RMCE01`, dumped as `.iso` or `.wbfs`.
-  Convert RVZ or NKit dumps to ISO in Dolphin first.
-- About **15 GB** of free space and an internet connection
+- **Mario Kart Wii (USA)**, game ID `RMCE01`, dumped as `.iso`, `.wbfs` or `.rvz` (Dolphin's compressed format).
+  Convert NKit dumps to ISO in Dolphin first.
+- About **30 GB** of free space and an internet connection
+
+The following dependencies are only needed if you **DON'T** want to use Docker to build.
+**On Windows you can skip them:** the builder offers to install whatever is missing.
 - [devkitPro](https://devkitpro.org/wiki/Getting_Started) with the 3DS tools (`3ds-dev`)
 - [Python 3.11–3.14](https://www.python.org/downloads/) and [Node.js LTS](https://nodejs.org) (Python 3.15 is not supported yet)
 - [Git](https://git-scm.com)
-- macOS: Xcode command line tools (`xcode-select --install`)
+- A C++ compiler for your computer, for two small helper programs:
+  - macOS: Xcode command line tools (`xcode-select --install`)
+  - Windows: `winget install MartinStorsjo.LLVM-MinGW.UCRT`, then open a new window
+  - Linux: `g++` or `clang++` from your package manager
+
+On Windows, you can also unpack a portable LLVM-MinGW toolchain into
+`.toolchain/llvm-mingw`, with `bin/clang++.exe` directly inside it. The Windows
+launcher uses that compiler for the build window only; your system PATH is
+unchanged. The `.toolchain` folder is excluded from Git.
 
 ## Building
 
 **macOS:** double-click `Build MKW CIA.command`, drag your disc image into the
 window and press Return.
+If macOS says you don't have the access privileges to open it, the file lost
+its permission to run (some unzip tools and single-file downloads drop it).
+Open Terminal, type `bash ` (with the space), drag `Build MKW CIA.command` into
+the window and press Return; this runs it the same way.
 
-**Windows:** double-click `Build MKW CIA.bat`, drag your disc image into the
-window and press Enter. *(New: please report how it goes.)*
+**Windows:** double-click `Build MKW CIA.bat`. If Python, Git, Node.js, a C++
+compiler or devkitPro is missing, it lists them and installs them when you press
+Enter (Windows asks for permission; in devkitPro's installer, tick *3DS
+Development*). Then drag your disc image into the window and press Enter.
 
-The first build takes about 30–60 minutes. Your CIA is saved to
-`build/release/mkw-3ds.cia`. If a build stops partway, run it again: finished
-steps are skipped. If it fails, share `build-cia-log.txt` when asking for help.
+**Linux** (Intel or AMD computers only, including Chromebooks with Linux turned on):
+install Python, Node.js, Git and `g++` with your package manager, then devkitPro.
+On Debian, Ubuntu and ChromeOS, devkitPro's package manager is installed with
+its own script first:
+
+```bash
+wget https://apt.devkitpro.org/install-devkitpro-pacman
+chmod +x ./install-devkitpro-pacman
+sudo ./install-devkitpro-pacman
+sudo dkp-pacman -S 3ds-dev
+```
+
+Then open a new terminal, go into the builder folder (`cd` to where you
+unzipped it) and run `bash "Build MKW CIA.command"`. Type or paste the path to
+your disc image when asked.
+
+**This version needs a new build.** Its converted game files changed, so build
+it **in a new, empty folder** (not your old builder folder).
+
+The first build takes a few hours. Your CIA is saved to
+`build/release/mkw-3ds.cia` and the game files to `build/release/sd-card/3ds/mkw-3ds`.
+If a build stops partway, run it again: finished steps are skipped. If it fails,
+share `build-cia-log.txt` when asking for help.
+
+**Mii faces:** license portraits and Mii drivers use the 3DS's Mii resource. The
+game asks your console for its own copy. If yours doesn't show them, put your
+console's `CFL_Res.dat` beside the builder before building.
+
+### Docker (suitable for any OS)
+
+You can also generate your `.cia` file using [Docker Engine](https://docs.docker.com/engine/install/) (Linux only) or [Docker Desktop](https://docs.docker.com/desktop/) (Windows, macOS, Linux):
+- Put your `.iso`, `.wbfs` or `.rvz` file inside the `mkw-rom` folder
+- Open a terminal window inside the project's root and run the following command:
+  ```
+  docker compose run --build --rm builder bash /workspace/build-mkw-cia-docker.sh
+  ```
+- Every dependency will be downloaded and installed and the build script will start automatically
+- If the build stops partway, run the above command again
+- On an ARM computer (Apple Silicon, Windows on Snapdragon) Docker runs the builder through its x86-64 emulation, which is slower. If you built Docker's image before 0.8.0 on one, remove it first (`docker compose down --rmi all -v`)
+- After the script is done running and you have copied `build/release/mkw-3ds.cia` somewhere safe (it is the only file you need), you can:
+  - Remove containers/images/networks/volumes associated with this project:
+    ```
+    docker compose down --rmi all -v
+    ```
+  - Delete the whole project folder
+- If you want to reclaim a little more space, you can also erase your Docker build cache:
+  ```
+  docker builder prune
+  ```
+- If you no longer need Docker, you can uninstall it as well
 
 ## Installing
 
 You need a 3DS with custom firmware ([3ds.hacks.guide](https://3ds.hacks.guide)).
 
-1. Copy `mkw-3ds.cia` to your SD card and install it with FBI.
-2. For sound, run DSP1 once to dump your sound firmware.
+1. Copy `build/release/mkw-3ds.cia` (about 2.4 GB) to your SD card and install it with FBI, or send it with FBI's remote install. You can delete the copied CIA once it's installed.
+2. Start the game once. Its first start copies the game files to `sd:/3ds/mkw-3ds` (a few minutes, only once), so quick updates can find them. Your saves in that folder are kept.
+3. For sound, run DSP1 once to dump your sound firmware.
 
-New 3DS / New 2DS run at 60 FPS (30 FPS with the 3D slider up); Old 3DS / 2DS at 30 FPS.
+Performance varies by console and course: New 3DS aims for 60 FPS and runs in
+the 40–60 range.
 
-**Please don't share built CIAs**: they contain Nintendo's game files. Share this builder instead.
+**If FBI can't install a CIA this big** on your console, build with `--sd-assets`: you get a small CIA, plus the `mkw-3ds` folder from `build/release/sd-card/3ds` to copy into the `3ds` folder on your SD card yourself (not the `3ds` folder itself: on a Mac, Finder can replace your card's whole `3ds` folder).
+
+**Please don't share your built files**: they contain Nintendo's game files.
+Share this builder instead.
 
 ## Quick updates (no rebuilding)
 
-### Who can use the QR code, and who has to build
-
-| You are… | What to do |
-|---|---|
-| **Built your game with v0.5.0 or newer** and copied `build/release/sd-card/3ds` to your SD card | ✅ **Scan the QR code below.** That's all. |
-| **Built with v0.4.1 or older** (or any older version) | ❌ **The QR code will NOT work for you.** Download the latest builder, build the game again and install the full CIA. After that, later updates are quick updates. |
-| **Never built the game** (no CIA from your own disc) | ❌ **The QR code is not the game.** It is a small update of a game you build yourself from your own Mario Kart Wii disc. Without a built game and its SD files it only shows a "build the game first" message. Use the builder. |
-| **Built with v0.5.0 or newer but didn't copy the SD folder** | ❌ Copy `build/release/sd-card/3ds` to the **root of your SD card** first, then scan. |
-
-**Windows:** games built on Windows with v0.5.0 or v0.5.1 are refused by the v0.5.1 update (fixed in v0.5.2: use the latest update).
-
-If you're unsure which version you built with, **build again with the latest
-builder**: it always works. The game also tells you on start-up when its files
-are too old for an update.
-
-### How to update
-
-**Once:** copy the folder **`build/release/sd-card/3ds`** from the builder to the
-**root of your SD card** (it adds the converted game files as `sd:/3ds/mkw-3ds`).
-
-**Then, for every update**, install the small **update CIA** (about 2 MB, no
-game files) in one of these ways:
+Once you've built **0.8.0 or newer** and let its first start copy the game
+files to the SD card (choose **A**), updates are a small **update CIA** (about
+3 MB, no game files) installed in one of these ways:
 
 | | |
 |---|---|
 | **FBI**: Remote Install → Scan QR Code | <img src="docs/fbi-update-qr.png" width="160"> |
-| **Universal-Updater**: Settings → Add store → scan this, then install *Mario Kart Wii 3DS (update)* whenever there's a new version | <img src="docs/universal-updater-qr.png" width="160"> |
+| **Universal-Updater**: Settings → Add store → scan this, then install *Mario Kart Wii 3DS (update)* | <img src="docs/universal-updater-qr.png" width="160"> |
 | **Manually**: download `MKW-3DS-Update.cia` from the [latest release](../../releases/latest) and install it with FBI | |
 
-The update installs over your game like any CIA update: your saves and SD files
-stay. After an update, the game shows what's new on its first launch.
-
-The QR codes always fetch the newest update. If an update ever needs newer game
-files, the game tells you on start-up: download the latest builder, build again
-and copy `build/release/sd-card/3ds` to your SD card again.
+An update is not the game: without a build from your own disc it can't run.
+**A game built with 0.7.0 or older can't use these updates**: build again with
+the latest builder. If an update ever needs newer game files, the game says so
+on start-up: download the latest builder and build again.
 
 ## Controls
 
 | Button | Action |
-|---|---|
-| Circle Pad | Steer; up/down when using an item throws forward/back |
+| --- | --- |
+| Circle Pad | Steer and choose the direction of an item throw |
 | A | Accelerate |
 | B | Brake / reverse |
-| R | Hop and drift; trick off a ramp |
-| X / Y | Trick (Circle Pad picks the direction) / bike wheelie |
-| D-pad | Trick / wheelie (Wii Classic Controller style) |
+| R | Hop and drift; trick off a ramp (License Settings > R Tricks: Off leaves R to hopping and drifting) |
+| Y / D-pad Up | Trick / bike wheelie |
+| X / ZL | Look behind |
 | L | Use item |
+| D-pad / ZR | Boost panel trick |
 | START | Pause |
-| SELECT | Speedometer on/off |
-| Touch screen | Switch the bottom-screen map view |
+| SELECT | Toggle the speedometer |
+| Touch screen | Menus: tap a button. Races: switch the lower-screen map view |
+
+Dynamic shadows and LED options are in License Settings.
 
 ## Contributing
 
-Bug reports and suggestions go in [Issues](../../issues). Pull requests are welcome.
-Please test changes on an emulator (Azahar) or real hardware before submitting.
+Bug reports and suggestions go in [Issues](../../issues). Please say which
+console and version you used, the mode and course, and the steps to reproduce.
+Keep game assets, saves and system files out of pull requests.
 
 ## Credits
 
-- **dudewhat**: the original Mario Kart Wii 3DS port and CIA builder this project continues
-- **MiniBandit**: this continuation
-- **Epic0522**: graphics upgrades: lighting, kart shadows, water, effects and menu highlights
-- **DarthMDev**: Old 3DS drawing performance fix
-- [Kinoko](https://github.com/vabold/Kinoko) by vabold (MIT): Mario Kart Wii physics
-- [noclip.website](https://github.com/magcius/noclip.website) (MIT): BRRES model reading
-- [gclib](https://github.com/LagoLunatic/gclib) by LagoLunatic (MIT): disc and texture tools
-- [citro3d](https://github.com/devkitPro/citro3d) by fincs (zlib): 3DS graphics
-- [ogws](https://github.com/doldecomp/ogws) and [mkw](https://github.com/snailspeed3/mkw) decompilation references (CC0)
-- [makerom](https://github.com/3DSGuy/Project_CTR) and [bannertool](https://github.com/Epicpkmn11/bannertool) for packaging
+- **dudewhat**: the original Mario Kart Wii 3DS port
+- **MiniBandit**: the continuation and the builder
+- **Epic (Epic0522)**: Redux, the game and interface this project now uses
+- **ethanseagull**: Mario Kart WiiDS
+- **DarthMDev**: Old 3DS drawing performance fix, race sound fixes and menu cadence
+- **Codiak540**: Old 3DS performance testing and optimisation research
+- **janedoemk3ds**: Old 3DS performance research with Codiak540
+- **vabold / Kinoko**: Mario Kart Wii physics
+- **noclip.website**: BRRES model parsing
+- **LagoLunatic / gclib**: disc and texture utilities
+- **devkitPro, libctru and Citro3D**: Nintendo 3DS development and graphics libraries
+- **CFL contributors**: native Mii rendering
+- **Font Awesome** (CC BY 4.0): the LAN play handshake icon
+- **Miccad / CadCaine** psx mode, optimising and custom loading screen
 
-Mario Kart Wii is © Nintendo. This is an unofficial fan project with no
-affiliation with Nintendo. See [NOTICE](NOTICE) for licensing.
+## Licence
+
+From version 0.8.0 this project's own code is under the **MKW 3DS Licence** ([LICENSE](LICENSE)): you can read it, build it for yourself and send pull requests, but you can't publish it, publish changed versions or builds of it, or copy it into another port. Only official builds can race each other online. Versions up to 0.7.0 stay MIT. Other contributors' work and third-party parts keep their own terms: see [NOTICE](NOTICE).
+
+ethanseagull's work stays under his MIT licence ([licenses/MIT-ethanseagull.txt](licenses/MIT-ethanseagull.txt)).

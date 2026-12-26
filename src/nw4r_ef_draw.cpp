@@ -253,6 +253,7 @@ struct Writer {
     const std::vector<Material>& materials;
     const TextureSize* sizes;u32 sizeCount;
     u32 vertexLimit;
+    const mkw::ClipFrustum* frustum=nullptr;
     const EmitterResource* res=nullptr;
     const Material* mat=nullptr;
     u8 cull=0;
@@ -344,6 +345,16 @@ struct Writer {
         if(out.vertices.size()>=vertexLimit)return;
         out.vertices.push_back(v);++out.batches.back().count;
     }
+    bool visible(Vec3 a,Vec3 b,Vec3 c) const {
+        if(!frustum)return true;
+        mkw::Bounds bounds{{a.x,a.y,a.z},{a.x,a.y,a.z}};
+        bounds.include({b.x,b.y,b.z});bounds.include({c.x,c.y,c.z});
+        return frustum->intersects(bounds);
+    }
+    void triangle(const DrawVertex& a,const DrawVertex& b,const DrawVertex& c){
+        if(!visible({a.x,a.y,a.z},{b.x,b.y,b.z},{c.x,c.y,c.z}))return;
+        emit(a);emit(b);emit(c);
+    }
     // GX_TRIANGLESTRIP as a triangle list; odd triangles swap their first two vertices
     // so every triangle keeps the strip's winding.
     struct Strip {
@@ -352,17 +363,28 @@ struct Writer {
         u32 count=0;
         void push(const DrawVertex& v){
             if(count<2){prev[count++]=v;return;}
-            if(count&1){writer.emit(prev[1]);writer.emit(prev[0]);}
-            else{writer.emit(prev[0]);writer.emit(prev[1]);}
-            writer.emit(v);
+            if(count&1)writer.triangle(prev[1],prev[0],v);
+            else writer.triangle(prev[0],prev[1],v);
             prev[0]=prev[1];prev[1]=v;++count;
         }
     };
     // GX_QUADS: (v0,v1,v2) and (v0,v2,v3); corners carry texcoords (0,1),(0,0),(1,0),(1,1).
-    void quad(Vec3 a,Vec3 b,Vec3 c,Vec3 d){
-        // Shared triangle corners have identical position, UVs and colour.
+    void emitQuad(Vec3 a,Vec3 b,Vec3 c,Vec3 d,bool first,bool second){
         const DrawVertex va=make(a,0,1),vb=make(b,0,0),vc=make(c,1,0),vd=make(d,1,1);
-        emit(va);emit(vb);emit(vc);emit(va);emit(vc);emit(vd);
+        if(first){emit(va);emit(vb);emit(vc);}
+        if(second){emit(va);emit(vc);emit(vd);}
+    }
+    void quad(Vec3 a,Vec3 b,Vec3 c,Vec3 d){
+        const bool first=visible(a,b,c),second=visible(a,c,d);
+        if(first||second)emitQuad(a,b,c,d,first,second);
+    }
+    // Billboard geometry is known before material setup. Fully clipped
+    // particles need no TEV register/UV work, lookup texel or empty batch.
+    // Their simulation and axis history continue unchanged.
+    void quad(const Particle& p,Vec3 a,Vec3 b,Vec3 c,Vec3 d){
+        const bool first=visible(a,b,c),second=visible(a,c,d);
+        if(!first&&!second)return;
+        setup(p);emitQuad(a,b,c,d,first,second);
     }
 };
 
@@ -395,7 +417,6 @@ void drawBillboard(Writer& w,ParticleManager& pm,const Mtx34& view){
         forEachDraw(pm,[&](Particle& p){
             const float sx=sizeX(p);if(sx<Eps)return;
             const float sy=sizeY(p);if(sy<Eps)return;
-            w.setup(p);
             Vec3 ahead=transformNormal(m,calcAhead(a,p,false));
             const float len2=ahead.x*ahead.x+ahead.y*ahead.y;
             float rs=0.f,rc=1.f;
@@ -412,7 +433,7 @@ void drawBillboard(Writer& w,ParticleManager& pm,const Mtx34& view){
             const Vec3 c{pos.x+A*e0+B*e1,pos.y+(C*e0-D*e1),pos.z};
             const Vec3 d0{A*sx-stretch*B*sy,C*sx+stretch*D*sy,0.f};
             const Vec3 d1{A*sx+stretch*B*sy,C*sx-stretch*D*sy,0.f};
-            w.quad(c-d0,c-d1,c+d0,c+d1);
+            w.quad(p,c-d0,c-d1,c+d0,c+d1);
         });
         return;
     }
@@ -423,7 +444,6 @@ void drawBillboard(Writer& w,ParticleManager& pm,const Mtx34& view){
     forEachDraw(pm,[&](Particle& p){
         const float sx=sizeX(p);if(sx<Eps)return;
         const float sy=sizeY(p);if(sy<Eps)return;
-        w.setup(p);
         const Vec3 rot=drawRotate(p);
         const Vec3 pos=transformCoord(m,p.p.position);
         float sr=0.f,cr=1.f;
@@ -434,7 +454,7 @@ void drawBillboard(Writer& w,ParticleManager& pm,const Mtx34& view){
         const Vec3 c{vxrc*e0+vyrs*e1+pos.x,vxrs*e0-vyrc*e1+pos.y,pos.z};
         const Vec3 d0{vxrc*crsx-vxrc*srsy-vyrs*srsx-vyrs*crsy,vxrs*crsx-vxrs*srsy+vyrc*srsx+vyrc*crsy,0.f};
         const Vec3 d1{vxrc*crsx+vxrc*srsy-vyrs*srsx+vyrs*crsy,vxrs*crsx+vxrs*srsy+vyrc*srsx-vyrc*crsy,0.f};
-        w.quad(c-d0,c-d1,c+d0,c+d1);
+        w.quad(p,c-d0,c-d1,c+d0,c+d1);
     });
 }
 
@@ -724,9 +744,28 @@ bool translateMaterial(const DrawSetting& d,Material& m){
     const bool maskedFragments=sameStages(d,{{0,{14,2,8,15},{0,0,0,1,3},{7,1,4,7},{0,0,0,1,3},12,0},
                                              {1,{15,14,8,4},{0,0,0,1,0},{7,7,7,2},{0,0,0,1,0},13,0},
                                              {255,{6,15,15,0},{0,0,0,1,0},{7,3,0,7},{0,0,0,1,0},0,0}});
+    const TevStageKey starRing0{0,{15,14,8,2},{0,0,0,1,3},{7,1,4,7},{0,0,0,1,3},12,0},
+                      starRing1{1,{14,4,8,15},{0,0,0,1,0},{7,2,4,7},{0,0,0,1,0},13,0};
+    const bool starRingSum=sameStages(d,{starRing0,starRing1,{255,{6,15,15,0},{0,0,0,1,0},{7,3,0,7},{0,0,0,1,0},0,0}});
     if(sameStages(d,{lerp0})){
         m.vertex={RegC1,RegC0};m.lookup={RegC0,ValNone};
         m.stages=1;m.stage[0]=standard;
+    }else if(sameStages(d,{{0,{15,15,15,2},{0,0,0,1,0},{7,1,4,7},{0,0,0,1,0},0,0}})){
+        // Blooper's main blot: C = C0, A = A0 * TEX0A.
+        m.vertex={RegC0,RegC0};m.stages=1;
+        m.stage[0]=stage(Func::Replace,{{Src::Vertex,C}},Func::Modulate,{{Src::Tex0,A},{Src::Vertex,A}});
+    }else if(sameStages(d,{{0,{15,2,8,15},{0,0,0,1,0},{7,1,4,7},{0,0,0,1,0},0,0}})){
+        // GCN DK Mountain boulder pieces (rk_DKrockGC0/1): C = C0 * TEX0C, A = A0 * TEX0A.
+        m.vertex={RegC0,RegC0};m.stages=1;
+        m.stage[0]=stage(Func::Modulate,{{Src::Vertex,C},{Src::Tex0,C}},Func::Modulate,{{Src::Tex0,A},{Src::Vertex,A}});
+    }else if(sameStages(d,{{0,{3,2,8,15},{0,0,0,1,0},{7,1,4,7},{0,0,0,1,0},0,0},
+                          {255,{15,4,0,15},{0,0,0,1,0},{0,7,7,7},{0,0,0,1,0},0,0}})){
+        // Stone offroad (rk_stone): CPREV = lerp(A0, C0, TEX0C), A = A0 * TEX0A; then
+        // C = C1 * CPREV. Both values stay in [0, 1], so the clamps match.
+        m.vertex={RegC0,RegC0};m.lookup={RegC1,ValNone};
+        m.stages=2;
+        m.stage[0]=stage(Func::Interpolate,{{Src::Vertex,C},{Src::Vertex,A},{Src::Tex0,C}},Func::Modulate,{{Src::Tex0,A},{Src::Vertex,A}});
+        m.stage[1]=stage(Func::Modulate,{{Src::Prev,C},{Src::Lookup,C}},Func::Replace,{{Src::Prev,A}});
     }else if(sameStages(d,{{0,{15,15,15,8},{0,0,0,1,0},{7,1,4,7},{0,0,0,1,0},0,0}})){
         // C = TEX0C, A = A0 * TEX0A.
         m.vertex={ValNone,RegC0};
@@ -736,6 +775,11 @@ bool translateMaterial(const DrawSetting& d,Material& m){
         m.vertex={RegC1,RegC0};m.lookup={RegC0,ValNone};
         m.stages=2;m.stage[0]=standard;
         m.stage[1]=stage(Func::Modulate,{{Src::Prev,C},{Src::Tex1,C}},Func::Replace,{{Src::Prev,A}});
+    }else if(sameStages(d,{lerp0,{255,{15,15,15,0},{0,0,0,1,0},{7,2,0,7},{0,0,0,1,0},0,0}})){
+        // Then C = CPREV, A = A1 * APREV (sliding penguin rk_pgnSlider_s).
+        m.vertex={RegC1,RegC0};m.lookup={RegC0,RegC1};
+        m.stages=2;m.stage[0]=standard;
+        m.stage[1]=stage(Func::Replace,{{Src::Prev,C}},Func::Modulate,{{Src::Prev,A},{Src::Lookup,A}});
     }else if(sameStages(d,{lerp0,{1,{6,0,8,15},{0,0,0,1,0},{7,0,4,7},{0,0,0,1,0},0,0}})){
         // Then C = lerp(C2, CPREV, TEX1C), A = APREV * TEX1A (rk_slipStream). C2 is the
         // second layer's secondary colour, animated by emitter time: a stage constant.
@@ -766,6 +810,18 @@ bool translateMaterial(const DrawSetting& d,Material& m){
         m.stage[2].constant={RegC1,ValNone};
         m.stage[3]=stage(Func::Add,{{Src::Buffer,C},{Src::Prev,C}},maskedFragments?Func::Modulate:Func::Replace,
                                            {{maskedFragments?Src::Buffer:Src::Prev,A},{Src::Prev,A}});
+    }else if(sameStages(d,{{0,{14,2,8,15},{0,0,0,1,0},{7,1,4,7},{0,0,0,1,0},12,0},
+                          {1,{4,6,8,0},{0,0,0,1,0},{0,7,7,7},{0,0,0,1,0},0,0}})){
+        // Cataquack lock-on !: CPREV = lerp(K0, C0, TEX0C), A = A0 * TEX0A;
+        // then C = CPREV + lerp(C1, C2, TEX1C). The sums are non-negative, so
+        // clamping after each PICA stage equals GX's one clamp.
+        m.vertex={RegC0,RegC0};m.lookup={RegK0,ValNone};
+        m.stages=3;
+        m.stage[0]=stage(Func::Interpolate,{{Src::Vertex,C},{Src::Lookup,C},{Src::Tex0,C}},Func::Modulate,{{Src::Tex0,A},{Src::Vertex,A}});
+        m.stage[1]=stage(Func::MultiplyAdd,{{Src::Tex1,C},{Src::Const,C},{Src::Prev,C}},Func::Replace,{{Src::Prev,A}});
+        m.stage[1].constant={RegC2,ValNone};
+        m.stage[2]=stage(Func::MultiplyAdd,{{Src::Tex1,IC},{Src::Const,C},{Src::Prev,C}},Func::Replace,{{Src::Prev,A}});
+        m.stage[2].constant={RegC1,ValNone};
     }else if(sameStages(d,{{0,{15,2,8,4},{0,0,0,1,0},{7,1,4,7},{0,0,0,1,0},0,0}})){
         // C = C0 * TEX0C + C1, A = A0 * TEX0A.
         m.vertex={RegC0,RegC0};m.lookup={RegC1,ValNone};
@@ -801,11 +857,10 @@ bool translateMaterial(const DrawSetting& d,Material& m){
         m.stage[2].constant={RegK1,ValNone};
         m.stage[3]=stage(Func::Interpolate,{{Src::Buffer,C},{Src::Prev,C},{Src::Const,C}},Func::Modulate,{{Src::Buffer,A},{Src::Prev,A}});
         m.stage[3].constant={ValHalf,ValNone};
-    }else if(sameStages(d,{{0,{15,14,8,2},{0,0,0,1,3},{7,1,4,7},{0,0,0,1,3},12,0},
-                          {1,{14,4,8,15},{0,0,0,1,0},{7,2,4,7},{0,0,0,1,0},13,0},
-                          {255,{15,15,15,6},{0,0,0,1,0},{7,3,0,7},{0,0,0,1,0},0,0}})){
+    }else if(sameStages(d,{starRing0,starRing1,{255,{15,15,15,6},{0,0,0,1,0},{7,3,0,7},{0,0,0,1,0},0,0}})||starRingSum){
         // C2 = K0 * TEX0C + C0, A2 = A0 * TEX0A; CPREV = lerp(K1, C1, TEX1C), APREV = A1 * TEX1A;
-        // C = C2, A = A2 * APREV.
+        // C = C2 (rk_StarRing_houshi: clamp(C2 + CPREV)), A = A2 * APREV. GX clamps C2 as
+        // MULTIPLY_ADD does; the lerp and the products stay in [0, 1].
         m.vertex={RegK0,RegC0};m.lookup={RegC0,ValNone};
         m.stages=4;
         m.stage[0]=stage(Func::MultiplyAdd,{{Src::Tex0,C},{Src::Vertex,C},{Src::Lookup,C}},Func::Modulate,{{Src::Tex0,A},{Src::Vertex,A}});
@@ -814,7 +869,7 @@ bool translateMaterial(const DrawSetting& d,Material& m){
         m.stage[1].constant={RegC1,RegC1};
         m.stage[2]=stage(Func::MultiplyAdd,{{Src::Tex1,IC},{Src::Const,C},{Src::Prev,C}},Func::Replace,{{Src::Prev,A}});
         m.stage[2].constant={RegK1,ValNone};
-        m.stage[3]=stage(Func::Replace,{{Src::Buffer,C}},Func::Modulate,{{Src::Buffer,A},{Src::Prev,A}});
+        m.stage[3]=stage(starRingSum?Func::Add:Func::Replace,{{Src::Buffer,C},{Src::Prev,C}},Func::Modulate,{{Src::Buffer,A},{Src::Prev,A}});
     }else if(sameStages(d,{{0,{8,15,15,15},{0,2,3,1,0},{7,1,4,7},{0,0,0,1,0},0,0},
                           {1,{8,15,15,0},{0,2,0,1,0},{0,7,7,7},{0,0,0,1,0},0,0}})){
         // C = (TEX0C - 0.5) / 2 (clamped); then C = TEX1C + CPREV - 0.5. A = A0 * TEX0A.
@@ -858,18 +913,19 @@ bool translateMaterial(const DrawSetting& d,Material& m){
 }
 
 void buildDrawList(System& s,const std::vector<Material>& materials,const TextureSize* textures,u32 textureCount,
-                   const Mtx34& view,DrawList& out,u32 vertexLimit){
+                   const Mtx34& view,DrawList& out,u32 vertexLimit,const mkw::ClipFrustum* frustum){
     out.clear();
-    Writer w{out,materials,textures,textureCount,u32(triangleVertexCount(vertexLimit,vertexLimit))};
+    Writer w{out,materials,textures,textureCount,u32(triangleVertexCount(vertexLimit,vertexLimit)),frustum};
+    for(unsigned cameraSpace=0;cameraSpace<2;++cameraSpace)
     for(Effect* e=s.active.head;e;e=e->next){
-        if(!(s.drawGroups>>e->group&1u))continue;
+        if((e->flags&2u)||!(s.drawGroups>>e->group&1u)||unsigned(s.cameraSpaceGroups>>e->group&1u)!=cameraSpace)continue;
         for(ParticleManager* pm=e->drawHead;pm;pm=pm->drawNext){
             const EmitterResource& res=*pm->res;
             const DrawSetting& d=res.desc.draw;
             if((d.flags&DrawSetting::Hidden)||(pm->emitter->prm.comFlags&EmitterDesc::DisableDraw))continue;
             if(!pm->particles.head||res.index>=materials.size()||!materials[res.index].valid)continue;
             w.res=&res;w.mat=&materials[res.index];w.cull=0;
-            const Mtx34 v=viewWithZOffset(view,*pm);
+            const Mtx34 v=viewWithZOffset(cameraSpace?Mtx34::identity():view,*pm);
             switch(d.ptclType){
             case 3:drawBillboard(w,*pm,v);break;
             case 4:drawDirectional(w,*pm,v);break;

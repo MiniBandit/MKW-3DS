@@ -1,6 +1,14 @@
-Fixed: quick updates on Windows builds
-  (game files were wrongly refused)
-Fixed: crash when closing the game
-Fixed: race-start sound on OK, and no
-  hop/drift sounds after finishing
-  (DarthMDev)
+New in 0.8.4:
+3D is back on New 3DS: just push the
+  3D slider up.
+Unlock Everything is in License
+  Settings, for licenses you have.
+PSX: a new look in Settings, with
+  blocky PlayStation-style textures.
+Racing staff ghosts works again.
+Wii mods that replace files can be
+  built in with the builder.
+R Tricks can be turned off in
+  License Settings.
+Shocked bikes shrink whole.
+New HOME Menu icon.

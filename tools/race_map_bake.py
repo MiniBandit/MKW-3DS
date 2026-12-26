@@ -19,6 +19,7 @@ import math
 import struct
 from pathlib import Path
 
+from gx_material import GMDL_SUBMESH_BYTES
 import numpy as np
 from PIL import Image
 
@@ -50,15 +51,15 @@ class Part:
     def __init__(self, path):
         b = path.read_bytes()
         magic, version, nv, ni, ns, nt = struct.unpack_from('<4s5I', b)
-        if magic != b'GMDL' or version not in (3, 4):
+        if magic != b'GMDL' or version not in GMDL_SUBMESH_BYTES:
             raise ValueError(f'Not a GMDL v3/v4 model: {path}')
-        record = 56 if version == 4 else 52
+        record = GMDL_SUBMESH_BYTES[version]
         self.submeshes = []
         for i in range(ns):
             raw = b[24 + i * record:24 + (i + 1) * record]
             if version == 3:
                 raw += bytes(12)
-            self.submeshes.append(SUBMESH.unpack(raw))
+            self.submeshes.append(SUBMESH.unpack(raw[:56]))
         at = 24 + ns * record
         self.textures = [b[at + i * 64:at + (i + 1) * 64].split(b'\0')[0].decode() for i in range(nt)]
         at += nt * 64
@@ -356,6 +357,9 @@ def alpha_pass(sub, alpha8):
     source = bool(flags & (1 << 31))
     if source:
         extended = anim >> 16
+        if not (flags >> 26) & 7 and extended & 255:
+            # Two-sided band (tools/gx_material.py alpha_band): A <= lo or A >= hi.
+            return (alpha8 <= (extended & 255) - 1) | (alpha8 >= extended >> 8)
         ref = (extended & 255) or (0, 128, 165, 255)[(flags >> 29) & 3]
         return ALPHA_COMPARE[(flags >> 26) & 7](alpha8, ref)
     return alpha8 > 127
