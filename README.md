@@ -185,6 +185,7 @@ Keep game assets, saves and system files out of pull requests.
 - **devkitPro, libctru and Citro3D**: Nintendo 3DS development and graphics libraries
 - **CFL contributors**: native Mii rendering
 - **Font Awesome** (CC BY 4.0): the LAN play handshake icon
+- **Miccad / CadCaine** psx mode, optimising and custom loading screen
 
 ## Licence
 
